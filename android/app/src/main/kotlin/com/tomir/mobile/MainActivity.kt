@@ -1,4 +1,4 @@
-package com.example.tomirmobile
+package com.tomir.mobile
 
 import io.flutter.embedding.android.FlutterActivity
 

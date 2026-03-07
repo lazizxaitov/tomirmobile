@@ -1,16 +1,28 @@
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:yandex_mapkit/yandex_mapkit.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:flutter/foundation.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'package:http/http.dart' as http;
+import 'dart:async';
+import 'dart:convert';
 import 'dart:ui';
 
 enum _ProfilePage {
   main,
   addresses,
   orders,
+  orderDetails,
   bonuses,
   settings,
 }
+
+enum _CheckoutOrderType { delivery, pickup }
+
+enum _CheckoutPaymentMethod { card, cash }
 
 class UzbekPhoneMaskFormatter extends TextInputFormatter {
   const UzbekPhoneMaskFormatter();
@@ -104,9 +116,8 @@ class TomirApp extends StatelessWidget {
           surface: cardWhite,
           onSurface: Color(0xFF1A1A1A),
         ),
-        textTheme: GoogleFonts.montserratTextTheme(
-          ThemeData.light().textTheme,
-        ).apply(
+        fontFamily: 'Montserrat',
+        textTheme: ThemeData.light().textTheme.apply(
           bodyColor: Colors.white,
           displayColor: Colors.white,
         ),
@@ -124,6 +135,27 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
+  static const _prefsKeyAuthorized = 'profile_authorized';
+  static const _prefsKeyUserName = 'profile_user_name';
+  static const _prefsKeyUserPhone = 'profile_user_phone';
+  static const _prefsKeyCustomerId = 'profile_customer_id';
+  static const _prefsKeyLanguage = 'profile_language';
+  static const _prefsKeyLanguageChosen = 'profile_language_chosen';
+  static const _prefsKeyAddresses = 'profile_addresses_json';
+  static const _prefsKeyActiveOrders = 'profile_active_orders_json';
+  static const _prefsKeyOrderHistory = 'profile_order_history_json';
+  static const _prefsKeyBonusPoints = 'profile_bonus_points';
+  static const _prefsKeyBonusHistory = 'profile_bonus_history_json';
+  static const _defaultApiBaseUrl = 'https://tomir-admin.uz';
+  static const _apiBaseUrl = String.fromEnvironment(
+    'API_BASE_URL',
+    defaultValue: _defaultApiBaseUrl,
+  );
+  static const _mobileApiKey = String.fromEnvironment(
+    'MOBILE_API_KEY',
+    defaultValue: '',
+  );
+
   int _selectedIndex = 0;
   String? _selectedCategoryTitle;
   Map<String, String>? _selectedProduct;
@@ -133,16 +165,23 @@ class _HomeScreenState extends State<HomeScreen> {
   int _detailPage = 0;
   bool _isImageFullscreen = false;
   bool _showCart = false;
+  bool _showCheckout = false;
   bool _showAuth = false;
   bool _showRegister = false;
   bool _isAuthorized = false;
-  String _userFullName = 'Пользователь';
+  String _userFullName = '';
   String _userPhone = '+998';
+  int? _customerId;
   _ProfilePage _profilePage = _ProfilePage.main;
-  String _selectedLanguage = 'Русский';
+  Map<String, String>? _openedOrder;
+  String _selectedLanguage = 'ru';
   bool _authOpenedFromCheckout = false;
   bool _didPrecacheImages = false;
+  bool _languageChooserShown = false;
+  bool _isBootstrapLoading = true;
+  bool _bootstrapReady = false;
   String? _authError;
+  String? _bootstrapError;
   bool _obscurePassword = true;
   bool _obscureRegisterPassword = true;
   final TextEditingController _phoneController =
@@ -155,112 +194,803 @@ class _HomeScreenState extends State<HomeScreen> {
       TextEditingController(text: '+998');
   final TextEditingController _registerPasswordController =
       TextEditingController();
+  final TextEditingController _checkoutBonusController =
+      TextEditingController();
+  final TextEditingController _checkoutCommentController =
+      TextEditingController();
+  final TextEditingController _categoriesSearchController =
+      TextEditingController();
+  final TextEditingController _productsSearchController =
+      TextEditingController();
   final List<Map<String, dynamic>> _cartItems = [];
-  final List<String> _userAddresses = [
-    'г. Ташкент, Юнусабад 12, дом 24',
-    'г. Ташкент, Чиланзар 3, дом 17',
-  ];
+  List<Map<String, dynamic>> _checkoutItems = [];
+  _CheckoutOrderType _checkoutOrderType = _CheckoutOrderType.delivery;
+  _CheckoutPaymentMethod _checkoutPaymentMethod = _CheckoutPaymentMethod.card;
+  bool _checkoutUseBonus = false;
+  String? _checkoutPickupPoint;
+  String? _checkoutAddress;
+  bool _isCheckoutSubmitting = false;
+  bool _isCategoryLoading = false;
+  final List<String> _userAddresses = [];
+  final Map<String, int> _addressIdByValue = {};
+  final List<Map<String, String>> _activeOrders = [];
+  final List<Map<String, String>> _orderHistory = [];
+  int _bonusPoints = 0;
+  final List<Map<String, dynamic>> _bonusHistory = [];
+  String _companyName = '';
+  String _companyAddress = '';
+  String _companyPhone = '';
+  String _companyWorkTime = '';
+  String _companyDescription = '';
+
+  static const Map<String, Map<String, String>> _i18n = {
+    'ru': {
+      'home': '\u0413\u043b\u0430\u0432\u043d\u0430\u044f',
+      'categories': '\u041a\u0430\u0442\u0435\u0433\u043e\u0440\u0438\u0438',
+      'profile': '\u041f\u0440\u043e\u0444\u0438\u043b\u044c',
+      'search': '\u041f\u043e\u0438\u0441\u043a',
+      'top_products': '\u0422\u043e\u043f \u0442\u043e\u0432\u0430\u0440\u044b',
+      'deals': '\u0421\u043a\u0438\u0434\u043a\u0438 \u0438 \u0430\u043a\u0446\u0438\u0438',
+      'all': '\u0412\u0441\u0435',
+      'cart': '\u041a\u043e\u0440\u0437\u0438\u043d\u0430',
+      'add': '\u0414\u043e\u0431\u0430\u0432\u0438\u0442\u044c',
+      'checkout': '\u041e\u043f\u043b\u0430\u0442\u0438\u0442\u044c',
+      'language': '\u042f\u0437\u044b\u043a \u043f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u044f',
+      'no_login': '\u041d\u0435 \u0432\u044b\u043f\u043e\u043b\u043d\u0435\u043d \u0432\u0445\u043e\u0434',
+      'login': '\u0412\u043e\u0439\u0442\u0438',
+      'register': '\u0417\u0430\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u043e\u0432\u0430\u0442\u044c\u0441\u044f',
+      'continue_auth': '\u0412\u043e\u0439\u0434\u0438\u0442\u0435 \u0438\u043b\u0438 \u0437\u0430\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u0443\u0439\u0442\u0435\u0441\u044c, \u0447\u0442\u043e\u0431\u044b \u043f\u0440\u043e\u0434\u043e\u043b\u0436\u0438\u0442\u044c.',
+      'addresses': '\u041c\u043e\u0438 \u0410\u0434\u0440\u0435\u0441\u0430',
+      'orders': '\u041c\u043e\u0438 \u0437\u0430\u043a\u0430\u0437\u044b',
+      'bonuses': '\u041c\u043e\u0438 \u0411\u043e\u043d\u0443\u0441\u044b',
+      'settings': '\u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438',
+      'edit_profile': '\u0420\u0435\u0434\u0430\u043a\u0442\u0438\u0440\u043e\u0432\u0430\u0442\u044c \u043f\u0440\u043e\u0444\u0438\u043b\u044c',
+      'save': '\u0421\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c',
+      'cancel': '\u041e\u0442\u043c\u0435\u043d\u0430',
+      'full_name': '\u0418\u043c\u044f \u0438 \u0444\u0430\u043c\u0438\u043b\u0438\u044f',
+      'phone_invalid': '\u041f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435 \u043d\u043e\u043c\u0435\u0440 \u0442\u0435\u043b\u0435\u0444\u043e\u043d\u0430',
+      'profile_save_error': '\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0441\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c \u043f\u0440\u043e\u0444\u0438\u043b\u044c',
+      'change_password': '\u0418\u0437\u043c\u0435\u043d\u0438\u0442\u044c \u043f\u0430\u0440\u043e\u043b\u044c',
+      'logout': '\u0412\u044b\u0439\u0442\u0438 \u0438\u0437 \u0430\u043a\u043a\u0430\u0443\u043d\u0442\u0430',
+      'delete_account': '\u0423\u0434\u0430\u043b\u0438\u0442\u044c \u0430\u043a\u043a\u0430\u0443\u043d\u0442',
+      'product': '\u0422\u043e\u0432\u0430\u0440',
+      'user': '\u041f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u0435\u043b\u044c',
+      'no_addresses': '\u0410\u0434\u0440\u0435\u0441\u0430 \u043f\u043e\u043a\u0430 \u043d\u0435 \u0434\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u044b',
+      'add_address': '\u0414\u043e\u0431\u0430\u0432\u0438\u0442\u044c \u0430\u0434\u0440\u0435\u0441',
+      'in_progress': '\u0412 \u043f\u0440\u043e\u0446\u0435\u0441\u0441\u0435',
+      'no_active_orders': '\u041d\u0435\u0442 \u0430\u043a\u0442\u0438\u0432\u043d\u044b\u0445 \u0437\u0430\u043a\u0430\u0437\u043e\u0432',
+      'order_history': '\u0418\u0441\u0442\u043e\u0440\u0438\u044f \u0437\u0430\u043a\u0430\u0437\u043e\u0432',
+      'bonus_history': '\u0418\u0441\u0442\u043e\u0440\u0438\u044f \u0431\u043e\u043d\u0443\u0441\u043e\u0432',
+      'order_success_title': '\u0417\u0430\u043a\u0430\u0437 \u0443\u0441\u043f\u0435\u0448\u043d\u043e \u043e\u0444\u043e\u0440\u043c\u043b\u0435\u043d',
+      'order_success_subtitle': '\u0412\u0430\u0448 \u0437\u0430\u043a\u0430\u0437 \u043f\u0440\u0438\u043d\u044f\u0442 \u0432 \u0440\u0430\u0431\u043e\u0442\u0443.',
+      'to_orders': '\u041a \u0437\u0430\u043a\u0430\u0437\u0443',
+      'to_home': '\u0412 \u0433\u043b\u0430\u0432\u043d\u043e\u0435 \u043c\u0435\u043d\u044e',
+      'order_status_in_progress': '\u0412 \u043f\u0440\u043e\u0446\u0435\u0441\u0441\u0435',
+      'order_status_done': '\u0417\u0430\u0432\u0435\u0440\u0448\u0435\u043d',
+      'order_status_accepted': '\u041f\u0440\u0438\u043d\u044f\u0442',
+      'order_status_delivering': '\u0412 \u0434\u043e\u0441\u0442\u0430\u0432\u043a\u0435',
+      'order_status_delivered': '\u0414\u043e\u0441\u0442\u0430\u0432\u043b\u0435\u043d',
+      'order_status_canceled': '\u041e\u0442\u043c\u0435\u043d\u0435\u043d',
+      'orders_empty': '\u0417\u0430\u043a\u0430\u0437\u043e\u0432 \u043f\u043e\u043a\u0430 \u043d\u0435\u0442',
+      'order_items_title': '\u0422\u043e\u0432\u0430\u0440\u044b \u0432 \u0437\u0430\u043a\u0430\u0437\u0435',
+      'order_details': '\u0414\u0435\u0442\u0430\u043b\u0438 \u0437\u0430\u043a\u0430\u0437\u0430',
+      'order_number': '\u041d\u043e\u043c\u0435\u0440',
+      'order_status': '\u0421\u0442\u0430\u0442\u0443\u0441',
+      'order_total': '\u0421\u0443\u043c\u043c\u0430',
+      'order_date': '\u0414\u0430\u0442\u0430',
+      'order_items_count': '\u0422\u043e\u0432\u0430\u0440\u043e\u0432',
+      'close': '\u0417\u0430\u043a\u0440\u044b\u0442\u044c',
+      'bonus_spent_order': '\u0421\u043f\u0438\u0441\u0430\u043d\u0438\u0435 \u043d\u0430 \u0437\u0430\u043a\u0430\u0437',
+      'bonus_earned_order': '\u041d\u0430\u0447\u0438\u0441\u043b\u0435\u043d\u0438\u0435 \u0437\u0430 \u0437\u0430\u043a\u0430\u0437',
+      'no_results': '\u041d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u043e',
+    },
+    'uz': {
+      'home': 'Bosh sahifa',
+      'categories': 'Kategoriyalar',
+      'profile': 'Profil',
+      'search': 'Qidiruv',
+      'top_products': 'Top mahsulotlar',
+      'deals': 'Chegirmalar',
+      'all': 'Barchasi',
+      'cart': 'Savat',
+      'add': "Qo'shish",
+      'checkout': "To'lash",
+      'language': 'Ilova tili',
+      'no_login': 'Tizimga kirilmagan',
+      'login': 'Kirish',
+      'register': "Ro'yxatdan o'tish",
+      'continue_auth': "Davom etish uchun tizimga kiring yoki ro'yxatdan o'ting.",
+      'addresses': 'Mening manzillarim',
+      'orders': 'Mening buyurtmalarim',
+      'bonuses': 'Mening bonuslarim',
+      'settings': 'Sozlamalar',
+      'edit_profile': 'Profilni tahrirlash',
+      'save': 'Saqlash',
+      'cancel': 'Bekor qilish',
+      'full_name': 'Ism va familiya',
+      'phone_invalid': 'Telefon raqamini tekshiring',
+      'profile_save_error': 'Profilni saqlab bo\'lmadi',
+      'change_password': "Parolni o'zgartirish",
+      'logout': 'Akkountdan chiqish',
+      'delete_account': "Akkountni o'chirish",
+      'product': 'Mahsulot',
+      'user': 'Foydalanuvchi',
+      'no_addresses': "Manzillar hali qo'shilmagan",
+      'add_address': "Manzil qo'shish",
+      'in_progress': 'Jarayonda',
+      'no_active_orders': "Faol buyurtmalar yo'q",
+      'order_history': 'Buyurtmalar tarixi',
+      'bonus_history': 'Bonuslar tarixi',
+      'order_success_title': 'Buyurtma muvaffaqiyatli yaratildi',
+      'order_success_subtitle': 'Buyurtmangiz qabul qilindi.',
+      'to_orders': 'Buyurtmalarga',
+      'to_home': 'Bosh menyuga',
+      'order_status_in_progress': 'Jarayonda',
+      'order_status_done': 'Yakunlangan',
+      'order_status_accepted': 'Qabul qilindi',
+      'order_status_delivering': 'Yetkazilmoqda',
+      'order_status_delivered': 'Yetkazildi',
+      'order_status_canceled': 'Bekor qilindi',
+      'orders_empty': 'Buyurtmalar hali yo\'q',
+      'order_items_title': 'Buyurtmadagi mahsulotlar',
+      'order_details': 'Buyurtma tafsilotlari',
+      'order_number': 'Raqam',
+      'order_status': 'Holat',
+      'order_total': 'Summa',
+      'order_date': 'Sana',
+      'order_items_count': 'Mahsulotlar',
+      'close': 'Yopish',
+      'bonus_spent_order': 'Buyurtma uchun yechildi',
+      'bonus_earned_order': 'Buyurtma uchun berildi',
+      'no_results': 'Hech narsa topilmadi',
+    },
+  };
+
+  bool get _isUz => _selectedLanguage == 'uz';
+
+  String _t(String key) =>
+      _i18n[_selectedLanguage]?[key] ?? _i18n['ru']![key] ?? key;
+
+  String _localText(Map<String, String> item, String field) {
+    final localized = _isUz ? item['${field}_uz'] : item['${field}_ru'];
+    if (localized != null && localized.isNotEmpty) return localized;
+    return item[field] ?? '';
+  }
+
+  Map<String, String> _localizedProduct(Map<String, String> item) {
+    final copy = Map<String, String>.from(item);
+    copy['title'] = _localText(item, 'title');
+    copy['subtitle'] = _localText(item, 'subtitle');
+    return copy;
+  }
 
   void _safeSetState(VoidCallback fn) {
     if (!mounted) return;
     setState(fn);
   }
 
-  final _categories = const [
-    {
-      'title': '\u0425\u0438\u043c\u0438\u044f \u0434\u043b\u044f \u0434\u043e\u043c\u0430',
-      'image':
-          'https://picsum.photos/seed/tomir-cat-1/800/800',
-    },
-    {
-      'title': '\u041f\u043e\u0441\u0443\u0434\u0430 \u0434\u043b\u044f \u043a\u0443\u0445\u043d\u0438',
-      'image':
-          'https://images.unsplash.com/photo-1523413651479-597eb2da0ad6?auto=format&fit=crop&w=800&q=80',
-    },
-    {
-      'title': '\u0422\u043e\u0432\u0430\u0440\u044b \u0434\u043b\u044f \u0434\u0435\u0442\u0435\u0439',
-      'image':
-          'https://images.unsplash.com/photo-1516627145497-ae6968895b74?auto=format&fit=crop&w=800&q=80',
-    },
-    {
-      'title': '\u0422\u043e\u0432\u0430\u0440\u044b \u0434\u043b\u044f \u0434\u043e\u043c\u0430',
-      'image':
-          'https://images.unsplash.com/photo-1501045661006-fcebe0257c3f?auto=format&fit=crop&w=800&q=80',
-    },
-  ];
+  Uri _apiUri(String path) => Uri.parse('$_apiBaseUrl$path');
 
-  final _topProducts = const [
-    {
-      'title': '\u0428\u043e\u043a\u043e\u043b\u0430\u0434\u043d\u0438\u0446\u0430',
-      'subtitle': '\u0412\u0430\u0437\u0430 \u0434\u043b\u044f \u0448\u043e\u043a\u043e\u043b\u0430\u0434\u043e\u0432 \u0437\u043e\u043b\u043e\u0442\u0438..',
-      'price': '45.000 \u0441\u0443\u043c',
-      'image':
-          'https://picsum.photos/seed/tomir-prod-1/800/800',
-    },
-    {
-      'title': '\u0413\u0435\u043b\u044c \u0434\u043b\u044f \u0441\u0442\u0438\u0440\u043a\u0438',
-      'subtitle': '\u042d\u0444\u0444\u0435\u043a\u0442\u0438\u0432\u043d\u043e \u0443\u0434\u0430\u043b\u044f\u0435\u0442 \u0441\u0442\u043e\u0439\u043a..',
-      'price': '55.000 \u0441\u0443\u043c',
-      'image':
-          'https://picsum.photos/seed/tomir-prod-2/800/800',
-    },
-    {
-      'title': '\u041a\u043e\u043f\u0438\u043b\u043a\u0430 \u0434\u043b\u044f \u0434\u0435\u0442\u0435\u0439',
-      'subtitle': '\u041a\u0440\u0443\u0442\u043e\u0439 \u043f\u043e\u0434\u0430\u0440\u043e\u043a \u0434\u043b\u044f \u0434\u0435\u0442\u0435\u0439..',
-      'price': '35.000 \u0441\u0443\u043c',
-      'image':
-          'https://images.unsplash.com/photo-1509223197845-458d87318791?auto=format&fit=crop&w=800&q=80',
-    },
-    {
-      'title': '\u0411\u043b\u0438\u043d\u043d\u0438\u0446\u0430',
-      'subtitle': 'Anisa Pizza Pan \u0443\u0434\u043e\u0431\u043d\u0430 \u0431\u043b..',
-      'price': '45.000 \u0441\u0443\u043c',
-      'image':
-          'https://images.unsplash.com/photo-1540189549336-e6e99c3679fe?auto=format&fit=crop&w=800&q=80',
-    },
-  ];
+  Map<String, String> _apiHeaders() {
+    final headers = <String, String>{
+      'Content-Type': 'application/json',
+    };
+    if (_mobileApiKey.trim().isNotEmpty) {
+      headers['x-api-key'] = _mobileApiKey.trim();
+    }
+    return headers;
+  }
 
-  final _deals = const [
-    {
-      'title': '\u0428\u043e\u043a\u043e\u043b\u0430\u0434\u043d\u0438\u0446\u0430',
-      'subtitle': '\u0412\u0430\u0437\u0430 \u0434\u043b\u044f \u0448\u043e\u043a\u043e\u043b\u0430\u0434\u043e\u0432 \u0437\u043e\u043b\u043e\u0442\u0438..',
-      'price': '35.000 \u0441\u0443\u043c',
-      'image':
-          'https://picsum.photos/seed/tomir-prod-1/800/800',
-    },
-    {
-      'title': '\u0413\u0435\u043b\u044c \u0434\u043b\u044f \u0441\u0442\u0438\u0440\u043a\u0438',
-      'subtitle': '\u042d\u0444\u0444\u0435\u043a\u0442\u0438\u0432\u043d\u043e \u0443\u0434\u0430\u043b\u044f\u0435\u0442 \u0441\u0442\u043e\u0439\u043a..',
-      'price': '45.000 \u0441\u0443\u043c',
-      'image':
-          'https://picsum.photos/seed/tomir-prod-2/800/800',
-    },
-    {
-      'title': '\u041a\u043e\u043f\u0438\u043b\u043a\u0430 \u0434\u043b\u044f \u0434\u0435\u0442\u0435\u0439',
-      'subtitle': '\u041a\u0440\u0443\u0442\u043e\u0439 \u043f\u043e\u0434\u0430\u0440\u043e\u043a \u0434\u043b\u044f \u0434\u0435\u0442\u0435\u0439..',
-      'price': '25.000 \u0441\u0443\u043c',
-      'image':
-          'https://images.unsplash.com/photo-1509223197845-458d87318791?auto=format&fit=crop&w=800&q=80',
-    },
-    {
-      'title': '\u0411\u043b\u0438\u043d\u043d\u0438\u0446\u0430',
-      'subtitle': 'Anisa Pizza Pan \u0443\u0434\u043e\u0431\u043d\u0430 \u0431\u043b..',
-      'price': '35.000 \u0441\u0443\u043c',
-      'image':
-          'https://images.unsplash.com/photo-1540189549336-e6e99c3679fe?auto=format&fit=crop&w=800&q=80',
-    },
-  ];
+  String _normalizePhone(String raw) {
+    final digits = raw.replaceAll(RegExp(r'[^0-9]'), '');
+    if (digits.startsWith('998') && digits.length >= 12) {
+      return '+${digits.substring(0, 12)}';
+    }
+    return raw.trim();
+  }
 
-  final List<String> _bannerImages = const [
-    'https://picsum.photos/seed/tomir-banner-1/1200/700',
-    'https://picsum.photos/seed/tomir-banner-2/1200/700',
-    'https://picsum.photos/seed/tomir-banner-3/1200/700',
-  ];
+  List<Map<String, String>> _decodeStringMapList(String raw) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return [];
+      return decoded
+          .whereType<Map>()
+          .map(
+            (e) => e.map(
+              (key, value) => MapEntry(key.toString(), value.toString()),
+            ),
+          )
+          .toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  List<Map<String, dynamic>> _decodeDynamicMapList(String raw) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return [];
+      return decoded
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> _loadPersistedProfileData() async {
+    SharedPreferences prefs;
+    try {
+      prefs = await SharedPreferences.getInstance();
+    } on MissingPluginException {
+      // Plugin is not ready on this platform/session yet.
+      return;
+    } catch (_) {
+      return;
+    }
+    final authorized = prefs.getBool(_prefsKeyAuthorized);
+    final name = prefs.getString(_prefsKeyUserName);
+    final phone = prefs.getString(_prefsKeyUserPhone);
+    final customerId = prefs.getInt(_prefsKeyCustomerId);
+    final language = prefs.getString(_prefsKeyLanguage);
+    final languageChosen = prefs.getBool(_prefsKeyLanguageChosen) ?? false;
+    final addressesRaw = prefs.getString(_prefsKeyAddresses);
+    final activeOrdersRaw = prefs.getString(_prefsKeyActiveOrders);
+    final orderHistoryRaw = prefs.getString(_prefsKeyOrderHistory);
+    final bonusPoints = prefs.getInt(_prefsKeyBonusPoints);
+    final bonusHistoryRaw = prefs.getString(_prefsKeyBonusHistory);
+
+    if (!mounted) return;
+    setState(() {
+      _isAuthorized = authorized ?? _isAuthorized;
+      _userFullName = name ?? _userFullName;
+      _userPhone = phone ?? _userPhone;
+      _customerId = customerId ?? _customerId;
+      final savedLang = language ?? _selectedLanguage;
+      if (savedLang == 'Русский') {
+        _selectedLanguage = 'ru';
+      } else if (savedLang == "O'zbekcha") {
+        _selectedLanguage = 'uz';
+      } else {
+        _selectedLanguage = savedLang;
+      }
+
+      if (addressesRaw != null) {
+        final decoded = _decodeStringMapList(addressesRaw)
+            .map((e) => e['value'] ?? '')
+            .where((e) => e.isNotEmpty)
+            .toList();
+        if (decoded.isNotEmpty) {
+          _userAddresses
+            ..clear()
+            ..addAll(decoded);
+        }
+      }
+
+      if (activeOrdersRaw != null) {
+        final decoded = _decodeStringMapList(activeOrdersRaw);
+        _activeOrders
+          ..clear()
+          ..addAll(decoded);
+      }
+
+      if (orderHistoryRaw != null) {
+        final decoded = _decodeStringMapList(orderHistoryRaw);
+        _orderHistory
+          ..clear()
+          ..addAll(decoded);
+      }
+
+      _bonusPoints = bonusPoints ?? _bonusPoints;
+
+      if (bonusHistoryRaw != null) {
+        final decoded = _decodeDynamicMapList(bonusHistoryRaw);
+        _bonusHistory
+          ..clear()
+          ..addAll(decoded);
+      }
+    });
+
+    final shouldAskLanguage = !languageChosen && language == null;
+    if (shouldAskLanguage) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _showInitialLanguageDialog(prefs);
+      });
+    } else if (language != null && !languageChosen) {
+      await prefs.setBool(_prefsKeyLanguageChosen, true);
+    }
+
+    if (_isAuthorized && _customerId != null) {
+      unawaited(_syncAuthorizedData());
+    }
+  }
+
+  Future<void> _showInitialLanguageDialog(SharedPreferences prefs) async {
+    if (!mounted || _languageChooserShown) return;
+    _languageChooserShown = true;
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) {
+        return AlertDialog(
+          backgroundColor: const Color(0xFFF7F3F1),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+          title: const Text(
+            'Выберите язык / Tilni tanlang',
+            style: TextStyle(
+              color: Color(0xFF8C0F16),
+              fontWeight: FontWeight.w700,
+              fontSize: 18,
+            ),
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                width: double.infinity,
+                height: 46,
+                child: ElevatedButton(
+                  onPressed: () async {
+                    if (!mounted) return;
+                    setState(() => _selectedLanguage = 'ru');
+                    await prefs.setString(_prefsKeyLanguage, 'ru');
+                    await prefs.setBool(_prefsKeyLanguageChosen, true);
+                    if (!context.mounted) return;
+                    Navigator.of(context).pop();
+                  },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF6FB833),
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                  child: const Text('Русский'),
+                ),
+              ),
+              const SizedBox(height: 10),
+              SizedBox(
+                width: double.infinity,
+                height: 46,
+                child: OutlinedButton(
+                  onPressed: () async {
+                    if (!mounted) return;
+                    setState(() => _selectedLanguage = 'uz');
+                    await prefs.setString(_prefsKeyLanguage, 'uz');
+                    await prefs.setBool(_prefsKeyLanguageChosen, true);
+                    if (!context.mounted) return;
+                    Navigator.of(context).pop();
+                  },
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: const Color(0xFF8C0F16),
+                    side: const BorderSide(color: Color(0xFF8C0F16)),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                  child: const Text("O'zbekcha"),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _persistProfileData() async {
+    SharedPreferences prefs;
+    try {
+      prefs = await SharedPreferences.getInstance();
+    } on MissingPluginException {
+      // Plugin is not ready on this platform/session yet.
+      return;
+    } catch (_) {
+      return;
+    }
+    await prefs.setBool(_prefsKeyAuthorized, _isAuthorized);
+    await prefs.setString(_prefsKeyUserName, _userFullName);
+    await prefs.setString(_prefsKeyUserPhone, _userPhone);
+    if (_customerId != null) {
+      await prefs.setInt(_prefsKeyCustomerId, _customerId!);
+    } else {
+      await prefs.remove(_prefsKeyCustomerId);
+    }
+    await prefs.setString(_prefsKeyLanguage, _selectedLanguage);
+    await prefs.setString(
+      _prefsKeyAddresses,
+      jsonEncode(_userAddresses.map((e) => {'value': e}).toList()),
+    );
+    await prefs.setString(_prefsKeyActiveOrders, jsonEncode(_activeOrders));
+    await prefs.setString(_prefsKeyOrderHistory, jsonEncode(_orderHistory));
+    await prefs.setInt(_prefsKeyBonusPoints, _bonusPoints);
+    await prefs.setString(_prefsKeyBonusHistory, jsonEncode(_bonusHistory));
+  }
+
+  final List<Map<String, String>> _categories = [];
+
+  final List<Map<String, String>> _topProducts = [];
+
+  final List<Map<String, String>> _deals = [];
+  final List<Map<String, String>> _categoryProducts = [];
+
+  final List<String> _bannerImages = [];
+  final List<String> _pickupPoints = [];
+
+  List<Map<String, String>> get _localizedCategories {
+    return _categories
+        .map((e) => Map<String, String>.from(e))
+        .map(
+          (item) => {
+            'title': _localText(item, 'title'),
+            'image': item['image'] ?? '',
+          },
+        )
+        .toList(growable: false);
+  }
+
+  List<Map<String, String>> get _localizedTopProducts {
+    return _topProducts
+        .map((e) => _localizedProduct(Map<String, String>.from(e)))
+        .toList(growable: false);
+  }
+
+  List<Map<String, String>> get _localizedDeals {
+    return _deals
+        .map((e) => _localizedProduct(Map<String, String>.from(e)))
+        .toList(growable: false);
+  }
+
+  String _formatSum(num value) {
+    final asInt = value.round();
+    final raw = asInt.toString();
+    final buffer = StringBuffer();
+    for (var i = 0; i < raw.length; i++) {
+      final fromEnd = raw.length - i;
+      buffer.write(raw[i]);
+      if (fromEnd > 1 && fromEnd % 3 == 1) {
+        buffer.write(' ');
+      }
+    }
+    return '${buffer.toString().trim()} сум';
+  }
+
+  String _absoluteUrl(String raw) {
+    final url = raw.trim();
+    if (url.isEmpty) return '';
+    if (url.startsWith('http://') || url.startsWith('https://')) return url;
+    if (url.startsWith('/')) return '$_apiBaseUrl$url';
+    return '$_apiBaseUrl/$url';
+  }
+
+  List<String> _productImages(Map<String, String> product) {
+    final raw = product['images'] ?? '';
+    final parsed = raw
+        .split('|||')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList(growable: false);
+    if (parsed.isNotEmpty) return parsed;
+    final single = (product['image'] ?? '').trim();
+    if (single.isNotEmpty) return [single];
+    return [''];
+  }
+
+  Future<bool> _loadBootstrapFromAdmin() async {
+    try {
+      final uri = Uri.parse('$_apiBaseUrl/api/mobile/bootstrap');
+      final response = await http
+          .get(uri, headers: _apiHeaders())
+          .timeout(const Duration(seconds: 12));
+      if (response.statusCode < 200 || response.statusCode >= 300) return false;
+
+      final payload = jsonDecode(response.body) as Map<String, dynamic>;
+      final data = payload['data'] as Map<String, dynamic>?;
+      if (data == null) return false;
+
+      final banners = (data['banners'] as List<dynamic>? ?? const []);
+      final categories = (data['categories'] as List<dynamic>? ?? const []);
+      final products = (data['products'] as List<dynamic>? ?? const []);
+      final branches = (data['branches'] as List<dynamic>? ?? const []);
+      final company = data['company'] as Map<String, dynamic>?;
+
+      final nextBannerImages = banners
+          .map((row) => row as Map<String, dynamic>)
+          .map((row) => _absoluteUrl((row['image_url'] ?? '').toString()))
+          .where((url) => url.isNotEmpty)
+          .toList(growable: false);
+
+      final nextCategories = categories
+          .map((row) => row as Map<String, dynamic>)
+          .map(
+            (row) => <String, String>{
+              'id': (row['id'] ?? '').toString(),
+              'title_ru': (row['name_ru'] ?? '').toString(),
+              'title_uz': (row['name_uz'] ?? '').toString(),
+              'title': (row['name_ru'] ?? '').toString(),
+              'image': _absoluteUrl((row['image_url'] ?? '').toString()),
+            },
+          )
+          .where((row) => (row['title_ru'] ?? '').isNotEmpty)
+          .toList(growable: false);
+
+      final nextProducts = products
+          .map((row) => row as Map<String, dynamic>)
+          .where((row) => (row['is_active'] ?? 1) == 1)
+          .map((row) {
+            final images = (row['images'] as List<dynamic>? ?? const []);
+            final imageUrls = images
+                .map((e) => _absoluteUrl(e.toString()))
+                .where((url) => url.isNotEmpty)
+                .toList(growable: false);
+            final image = imageUrls.isNotEmpty ? imageUrls.first : '';
+            final subtitleRu = (row['description_text_ru'] ?? '').toString();
+            final subtitleUz = (row['description_text_uz'] ?? '').toString();
+            final rawPrice = row['price'];
+            final priceValue = rawPrice is num
+                ? rawPrice
+                : num.tryParse(rawPrice?.toString() ?? '0') ?? 0;
+            return <String, String>{
+              'id': (row['id'] ?? '').toString(),
+              'category_id': (row['category_id'] ?? '').toString(),
+              'title_ru': (row['title_ru'] ?? '').toString(),
+              'title_uz': (row['title_uz'] ?? '').toString(),
+              'title': (row['title_ru'] ?? '').toString(),
+              'subtitle_ru': subtitleRu,
+              'subtitle_uz': subtitleUz,
+              'subtitle': subtitleRu,
+              'price': _formatSum(priceValue),
+              'image': image,
+                'images': imageUrls.join('|||'),
+            };
+          })
+          .where((row) => (row['title_ru'] ?? '').isNotEmpty)
+          .toList(growable: false);
+
+      final nextPickupPoints = branches
+          .map((row) => row as Map<String, dynamic>)
+          .where((row) => (row['is_active'] ?? 1) == 1)
+          .map((row) {
+            final name = (row['name'] ?? row['title'] ?? '').toString().trim();
+            final address = (row['address'] ?? '').toString().trim();
+            if (name.isNotEmpty && address.isNotEmpty) return '$name: $address';
+            return name.isNotEmpty ? name : address;
+          })
+          .where((e) => e.isNotEmpty)
+          .toList(growable: false);
+
+      if (!mounted) return false;
+      setState(() {
+        _bannerImages
+          ..clear()
+          ..addAll(nextBannerImages);
+
+        _categories
+          ..clear()
+          ..addAll(nextCategories);
+
+        _topProducts
+          ..clear()
+          ..addAll(nextProducts.take(4));
+
+        _deals
+          ..clear()
+          ..addAll(nextProducts.skip(4).take(4).isNotEmpty
+              ? nextProducts.skip(4).take(4)
+              : nextProducts.take(4));
+
+        _pickupPoints
+          ..clear()
+          ..addAll(nextPickupPoints);
+
+        _companyName = (company?['name'] ?? company?['title'] ?? '').toString();
+        _companyAddress = (company?['address'] ?? '').toString();
+        _companyPhone = (company?['phone'] ?? '').toString();
+        _companyWorkTime =
+            (company?['work_time'] ?? company?['working_hours'] ?? '')
+                .toString();
+        _companyDescription =
+            (company?['description'] ?? company?['about'] ?? '').toString();
+      });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
 
   @override
   void initState() {
     super.initState();
     _bannerController = PageController();
+    _loadPersistedProfileData();
+    _loadBootstrapGate();
+  }
+
+  Future<void> _loadBootstrapGate() async {
+    if (!mounted) return;
+    setState(() {
+      _isBootstrapLoading = true;
+      _bootstrapError = null;
+    });
+    final ok = await _loadBootstrapFromAdmin();
+    if (!mounted) return;
+    setState(() {
+      _isBootstrapLoading = false;
+      _bootstrapReady = ok;
+      _bootstrapError = ok ? null : 'Нет подключения к интернету или сервер недоступен';
+    });
+  }
+
+  Future<void> _syncAuthorizedData() async {
+    if (_customerId == null) return;
+    await Future.wait([
+      _loadProfileFromApi(_customerId!),
+      _loadBonusFromApi(_customerId!),
+      _loadAddressesFromApi(_customerId!),
+      _loadOrdersFromApi(_customerId!),
+    ]);
+    _persistProfileData();
+  }
+
+  Future<void> _loadProfileFromApi(int customerId) async {
+    try {
+      final response = await http
+          .get(
+            _apiUri('/api/public/customers/$customerId/profile'),
+            headers: _apiHeaders(),
+          )
+          .timeout(const Duration(seconds: 12));
+      if (response.statusCode < 200 || response.statusCode >= 300) return;
+      final body = jsonDecode(response.body) as Map<String, dynamic>;
+      final item = body['item'] as Map<String, dynamic>?;
+      if (item == null || !mounted) return;
+      final bonusFromApi = _extractBonusPoints(item);
+      setState(() {
+        _userFullName = (item['name'] ?? '').toString();
+        _userPhone = (item['phone'] ?? '').toString();
+        if (bonusFromApi != null) {
+          _bonusPoints = bonusFromApi;
+        }
+      });
+    } catch (_) {}
+  }
+
+  int? _extractBonusPoints(Map<String, dynamic> item) {
+    const keys = [
+      'bonus_balance',
+      'bonusPoints',
+      'bonus_points',
+      'bonuses',
+      'bonus',
+      'points',
+      'loyalty_points',
+    ];
+    for (final key in keys) {
+      final raw = item[key];
+      if (raw is int) return raw;
+      final parsed = int.tryParse(raw?.toString() ?? '');
+      if (parsed != null) return parsed;
+    }
+    return null;
+  }
+
+  Future<void> _loadBonusFromApi(int customerId) async {
+    try {
+      final response = await http
+          .get(
+            _apiUri('/api/public/customers/$customerId/bonus'),
+            headers: _apiHeaders(),
+          )
+          .timeout(const Duration(seconds: 12));
+      if (response.statusCode < 200 || response.statusCode >= 300) return;
+      final body = jsonDecode(response.body) as Map<String, dynamic>;
+      final item = body['item'] as Map<String, dynamic>?;
+      if (item == null) return;
+      final raw = item['balance'];
+      final balance = raw is int ? raw : int.tryParse(raw?.toString() ?? '');
+      if (balance == null || !mounted) return;
+      setState(() => _bonusPoints = balance);
+    } catch (_) {}
+  }
+
+  Future<void> _loadAddressesFromApi(int customerId) async {
+    try {
+      final response = await http
+          .get(
+            _apiUri('/api/public/customers/$customerId/addresses'),
+            headers: _apiHeaders(),
+          )
+          .timeout(const Duration(seconds: 12));
+      if (response.statusCode < 200 || response.statusCode >= 300) return;
+      final body = jsonDecode(response.body) as Map<String, dynamic>;
+      final items = (body['items'] as List<dynamic>? ?? const []);
+      final nextAddressMap = <String, int>{};
+      final next = items
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .map((row) {
+            final idRaw = row['id'];
+            final id = idRaw is int ? idRaw : int.tryParse(idRaw?.toString() ?? '');
+            final label = (row['label'] ?? '').toString().trim();
+            final line = (row['addressLine'] ?? '').toString().trim();
+            final comment = (row['comment'] ?? '').toString().trim();
+            if (label.isEmpty && line.isEmpty) return '';
+            final formatted =
+                comment.isEmpty ? '$label: $line' : '$label: $line ($comment)';
+            if (id != null) {
+              nextAddressMap[formatted] = id;
+            }
+            return formatted;
+          })
+          .where((e) => e.trim().isNotEmpty)
+          .toList(growable: false);
+      if (!mounted) return;
+      setState(() {
+        _userAddresses
+          ..clear()
+          ..addAll(next);
+        _addressIdByValue
+          ..clear()
+          ..addAll(nextAddressMap);
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _loadOrdersFromApi(int customerId) async {
+    try {
+      final response = await http
+          .get(
+            _apiUri('/api/public/customers/$customerId/orders'),
+            headers: _apiHeaders(),
+          )
+          .timeout(const Duration(seconds: 12));
+      if (response.statusCode < 200 || response.statusCode >= 300) return;
+      final body = jsonDecode(response.body) as Map<String, dynamic>;
+      final items = (body['items'] as List<dynamic>? ?? const []);
+      final nextActive = <Map<String, String>>[];
+      final nextHistory = <Map<String, String>>[];
+      for (final raw in items.whereType<Map>()) {
+        final row = Map<String, dynamic>.from(raw);
+        final status = (row['status'] ?? '').toString();
+        final createdAt = (row['created_at'] ?? '').toString();
+        final dt = DateTime.tryParse(createdAt)?.toLocal();
+        final listItems = (row['items'] as List<dynamic>? ?? const []);
+        final totalRaw = row['total_amount'];
+        final total = totalRaw is num
+            ? totalRaw.toInt()
+            : int.tryParse(totalRaw?.toString() ?? '0') ?? 0;
+        final mapped = <String, String>{
+          'number': '#${row['id'] ?? '-'}',
+          'status': status,
+          'total': _formatMoney(total),
+          'date': dt != null ? _formatOrderDate(dt) : '-',
+          'items_count': listItems.length.toString(),
+        };
+        if (_isActiveOrderStatus(status)) {
+          nextActive.add(mapped);
+        } else {
+          nextHistory.add(mapped);
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _activeOrders
+          ..clear()
+          ..addAll(nextActive);
+        _orderHistory
+          ..clear()
+          ..addAll(nextHistory);
+      });
+    } catch (_) {}
+  }
+
+  bool _isActiveOrderStatus(String raw) {
+    final status = raw.trim().toLowerCase();
+    return status == 'paid' || status == 'accepted' || status == 'in_delivery';
   }
 
   @override
@@ -273,7 +1003,7 @@ class _HomeScreenState extends State<HomeScreen> {
       precacheImage(
         NetworkImage(url),
         context,
-        onError: (Object _, StackTrace? __) {},
+        onError: (Object _, StackTrace? _) {},
       );
     }
   }
@@ -285,6 +1015,18 @@ class _HomeScreenState extends State<HomeScreen> {
     final contentWidth = maxWidth < designContentWidth
         ? maxWidth
         : designContentWidth;
+
+    if (!_bootstrapReady) {
+      return Scaffold(
+        backgroundColor: const Color(0xFF8C0F16),
+        body: SafeArea(
+          child: Center(
+            child: _buildNoInternetCard(contentWidth),
+          ),
+        ),
+      );
+    }
+
     Widget page = _buildTabsContent(contentWidth);
 
     if (_showRegister == true) {
@@ -297,6 +1039,10 @@ class _HomeScreenState extends State<HomeScreen> {
       page = _buildCartContent(contentWidth);
     }
 
+    if (_showCheckout) {
+      page = _buildCheckoutContent(contentWidth);
+    }
+
     if (_selectedProduct != null) {
       page = _buildProductDetail(_selectedProduct!);
       page = MediaQuery.removePadding(
@@ -306,16 +1052,80 @@ class _HomeScreenState extends State<HomeScreen> {
       );
     }
 
+    final isAtRoot =
+        _selectedIndex == 0 &&
+        _selectedCategoryTitle == null &&
+        _selectedProduct == null &&
+        _showCart != true &&
+        _showCheckout != true &&
+        _showAuth != true &&
+        _showRegister != true &&
+        _profilePage == _ProfilePage.main;
+
     return PopScope(
-      canPop: !( (_showAuth == true) || (_showRegister == true) ),
+      canPop: isAtRoot,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
-        if (_showAuth == true || _showRegister == true) {
+
+        if (_showRegister == true) {
+          setState(() {
+            _showRegister = false;
+            _showAuth = true;
+            _authError = null;
+          });
+          return;
+        }
+
+        if (_showAuth == true) {
           setState(() {
             _showAuth = false;
-            _showRegister = false;
             _authOpenedFromCheckout = false;
             _authError = null;
+          });
+          return;
+        }
+
+        if (_selectedProduct != null) {
+          setState(() {
+            _selectedProduct = null;
+            _isImageFullscreen = false;
+          });
+          return;
+        }
+
+        if (_showCheckout == true) {
+          setState(() {
+            _showCheckout = false;
+            _showCart = true;
+            _isCheckoutSubmitting = false;
+          });
+          return;
+        }
+
+        if (_showCart == true) {
+          setState(() {
+            _showCart = false;
+          });
+          return;
+        }
+
+        if (_selectedIndex == 2 && _profilePage != _ProfilePage.main) {
+          setState(() {
+            _profilePage = _ProfilePage.main;
+          });
+          return;
+        }
+
+        if (_selectedIndex == 1 && _selectedCategoryTitle != null) {
+          setState(() {
+            _selectedCategoryTitle = null;
+          });
+          return;
+        }
+
+        if (_selectedIndex != 0) {
+          setState(() {
+            _selectedIndex = 0;
           });
         }
       },
@@ -330,6 +1140,7 @@ class _HomeScreenState extends State<HomeScreen> {
             bottom: 0,
             child: (_selectedProduct == null &&
                     _showCart != true &&
+                    _showCheckout != true &&
                     _showAuth != true &&
                     _showRegister != true)
                 ? SafeArea(
@@ -337,6 +1148,9 @@ class _HomeScreenState extends State<HomeScreen> {
                     child: _BottomNavBar(
                       selectedIndex: _selectedIndex,
                       onSelect: _onTabSelected,
+                      homeLabel: _t('home'),
+                      categoriesLabel: _t('categories'),
+                      profileLabel: _t('profile'),
                     ),
                   )
                 : const SizedBox.shrink(),
@@ -349,8 +1163,98 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _buildTopBar() {
     return _TopBar(
+      onLogoTap: _showAboutCompanyDialog,
       onCartTap: _openCart,
       hasCartItems: _cartItems.isNotEmpty,
+    );
+  }
+
+  Widget _buildNoInternetCard(double contentWidth) {
+    return SizedBox(
+      width: contentWidth,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(22, 26, 22, 20),
+          decoration: BoxDecoration(
+            color: const Color(0xFFF7F3F1),
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 74,
+                height: 74,
+                decoration: BoxDecoration(
+                  color: const Color(0x1F8C0F16),
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: const Icon(
+                  Icons.wifi_off_rounded,
+                  size: 38,
+                  color: Color(0xFF8C0F16),
+                ),
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                'Интернет недоступен',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 24,
+                  fontWeight: FontWeight.w800,
+                  color: Color(0xFF8C0F16),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                _bootstrapError ??
+                    'Проверьте подключение и повторите попытку.',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 14,
+                  color: Color(0xCC8C0F16),
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 18),
+              SizedBox(
+                width: double.infinity,
+                height: 46,
+                child: ElevatedButton.icon(
+                  onPressed: _isBootstrapLoading ? null : _loadBootstrapGate,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF6FB833),
+                    foregroundColor: Colors.white,
+                    disabledBackgroundColor: const Color(0xFF9ACD73),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    elevation: 0,
+                  ),
+                  icon: _isBootstrapLoading
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
+                          ),
+                        )
+                      : const Icon(Icons.refresh_rounded),
+                  label: Text(
+                    _isBootstrapLoading ? 'Проверка...' : 'Повторить',
+                    style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
@@ -383,6 +1287,7 @@ class _HomeScreenState extends State<HomeScreen> {
         _profilePage = _ProfilePage.main;
       }
       _showCart = false;
+      _showCheckout = false;
     });
   }
 
@@ -396,6 +1301,9 @@ class _HomeScreenState extends State<HomeScreen> {
     final productItemWidth = ((safeListWidth / 3) * 0.94).clamp(1.0, 10000.0).toDouble();
     final productScale = productItemWidth / 78;
     final productListHeight = (138 * productScale).clamp(1.0, 10000.0).toDouble();
+    final categories = _localizedCategories;
+    final topProducts = _localizedTopProducts;
+    final deals = _localizedDeals;
     return Column(
       children: [
         Padding(
@@ -431,7 +1339,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         _buildSectionHeader(
-                          '\u041a\u0430\u0442\u0435\u0433\u043e\u0440\u0438\u0438',
+                          _t('categories'),
                           onTap: () {
                             setState(() => _selectedCategoryTitle = null);
                             _onTabSelected(1);
@@ -442,12 +1350,12 @@ class _HomeScreenState extends State<HomeScreen> {
                           height: categoryItemHeight,
                           child: ListView.separated(
                             scrollDirection: Axis.horizontal,
-                            itemCount: _categories.length,
+                            itemCount: categories.length,
                             padding: const EdgeInsets.only(right: 24),
                             separatorBuilder: (_, _) =>
                                 const SizedBox(width: gap),
                             itemBuilder: (context, index) {
-                              final item = _categories[index];
+                              final item = categories[index];
                               return SizedBox(
                                 width: categoryItemWidth,
                                 height: categoryItemHeight,
@@ -463,20 +1371,18 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                         ),
                         const SizedBox(height: 28),
-                        _buildSectionHeader(
-                          '\u0422\u043e\u043f \u0442\u043e\u0432\u0430\u0440\u044b',
-                        ),
+                        _buildSectionHeader(_t('top_products')),
                         const SizedBox(height: 14),
                         SizedBox(
                           height: productListHeight,
                           child: ListView.separated(
                             scrollDirection: Axis.horizontal,
-                            itemCount: _topProducts.length,
+                            itemCount: topProducts.length,
                             padding: const EdgeInsets.only(right: 24),
                             separatorBuilder: (_, _) =>
                                 const SizedBox(width: gap),
                             itemBuilder: (context, index) {
-                              final item = _topProducts[index];
+                              final item = topProducts[index];
                               return _ProductCard(
                                 width: productItemWidth,
                                 title: item['title']!,
@@ -493,20 +1399,18 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                         ),
                         const SizedBox(height: 28),
-                        _buildSectionHeader(
-                          '\u0421\u043a\u0438\u0434\u043a\u0438 \u0438 \u0430\u043a\u0446\u0438\u0438',
-                        ),
+                        _buildSectionHeader(_t('deals')),
                         const SizedBox(height: 14),
                         SizedBox(
                           height: productListHeight,
                           child: ListView.separated(
                             scrollDirection: Axis.horizontal,
-                            itemCount: _deals.length,
+                            itemCount: deals.length,
                             padding: const EdgeInsets.only(right: 24),
                             separatorBuilder: (_, _) =>
                                 const SizedBox(width: gap),
                             itemBuilder: (context, index) {
-                              final item = _deals[index];
+                              final item = deals[index];
                               return _ProductCard(
                                 width: productItemWidth,
                                 title: item['title']!,
@@ -542,10 +1446,17 @@ class _HomeScreenState extends State<HomeScreen> {
         .clamp(0.0, double.infinity)
         .toDouble();
     final itemWidth = (safeGridWidth / crossAxisCount).clamp(1.0, 10000.0).toDouble();
-    final items = List.generate(
-      20,
-      (index) => _topProducts[index % _topProducts.length],
-    );
+    final allItems = _categoryProducts
+        .map((e) => _localizedProduct(Map<String, String>.from(e)))
+        .toList(growable: false);
+    final query = _productsSearchController.text.trim().toLowerCase();
+    final items = query.isEmpty
+        ? allItems
+        : allItems.where((item) {
+            final text =
+                '${item['title'] ?? ''} ${item['subtitle'] ?? ''}'.toLowerCase();
+            return text.contains(query);
+          }).toList(growable: false);
     return Column(
       children: [
         Padding(
@@ -564,7 +1475,11 @@ class _HomeScreenState extends State<HomeScreen> {
                       hasCartItems: _cartItems.isNotEmpty,
                     ),
                     const SizedBox(height: 14),
-                    const _SearchField(),
+                    _SearchField(
+                      hint: _t('search'),
+                      controller: _productsSearchController,
+                      onChanged: (_) => setState(() {}),
+                    ),
                   ],
                 ),
               ),
@@ -578,31 +1493,45 @@ class _HomeScreenState extends State<HomeScreen> {
               width: contentWidth,
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: GridView.builder(
-                  padding: const EdgeInsets.only(bottom: 140),
-                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: crossAxisCount,
-                    crossAxisSpacing: gap,
-                    mainAxisSpacing: 16,
-                    childAspectRatio: itemWidth / (itemWidth * 1.77),
-                  ),
-                  itemCount: items.length,
-                  itemBuilder: (context, index) {
-                    final item = items[index];
-                    return _ProductCard(
-                      width: itemWidth,
-                      title: item['title']!,
-                      subtitle: item['subtitle']!,
-                      price: item['price']!,
-                      imageUrl: item['image']!,
-                      onTap: () => _openProduct(item),
-                      qty: _getCartQty(item['title']!),
-                      onAddTap: () => _addToCart(item),
-                      onIncreaseTap: () => _increaseProductQty(item),
-                      onDecreaseTap: () => _decreaseProductQty(item),
-                    );
-                  },
-                ),
+                child: _isCategoryLoading
+                    ? const Center(
+                        child: CircularProgressIndicator(color: Colors.white),
+                      )
+                    : items.isEmpty
+                        ? Center(
+                            child: Text(
+                              _t('no_results'),
+                              style: const TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          )
+                        : GridView.builder(
+                        padding: const EdgeInsets.only(bottom: 140),
+                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: crossAxisCount,
+                          crossAxisSpacing: gap,
+                          mainAxisSpacing: 16,
+                          childAspectRatio: itemWidth / (itemWidth * 1.77),
+                        ),
+                        itemCount: items.length,
+                        itemBuilder: (context, index) {
+                          final item = items[index];
+                          return _ProductCard(
+                            width: itemWidth,
+                            title: item['title']!,
+                            subtitle: item['subtitle']!,
+                            price: item['price']!,
+                            imageUrl: item['image']!,
+                            onTap: () => _openProduct(item),
+                            qty: _getCartQty(item['title']!),
+                            onAddTap: () => _addToCart(item),
+                            onIncreaseTap: () => _increaseProductQty(item),
+                            onDecreaseTap: () => _decreaseProductQty(item),
+                          );
+                        },
+                        ),
               ),
             ),
           ),
@@ -612,6 +1541,13 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _buildCategoriesContent(double contentWidth) {
+    final allCategories = _localizedCategories;
+    final query = _categoriesSearchController.text.trim().toLowerCase();
+    final categories = query.isEmpty
+        ? allCategories
+        : allCategories
+            .where((item) => (item['title'] ?? '').toLowerCase().contains(query))
+            .toList(growable: false);
     final width = (contentWidth - 32).clamp(0.0, double.infinity).toDouble();
     const crossAxisCount = 3;
     const gap = 14.0;
@@ -633,12 +1569,17 @@ class _HomeScreenState extends State<HomeScreen> {
                 child: Column(
                   children: [
                     _TopBarWithTitle(
-                      title: '\u041a\u0430\u0442\u0435\u0433\u043e\u0440\u0438\u0438',
+                      title: _t('categories'),
+                      onLogoTap: _showAboutCompanyDialog,
                       onCartTap: _openCart,
                       hasCartItems: _cartItems.isNotEmpty,
                     ),
                     const SizedBox(height: 14),
-                    const _SearchField(),
+                    _SearchField(
+                      hint: _t('search'),
+                      controller: _categoriesSearchController,
+                      onChanged: (_) => setState(() {}),
+                    ),
                   ],
                 ),
               ),
@@ -652,7 +1593,17 @@ class _HomeScreenState extends State<HomeScreen> {
               width: contentWidth,
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: GridView.builder(
+                child: categories.isEmpty
+                    ? Center(
+                        child: Text(
+                          _t('no_results'),
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      )
+                    : GridView.builder(
                   padding: const EdgeInsets.only(bottom: 140),
                   gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                     crossAxisCount: crossAxisCount,
@@ -660,9 +1611,9 @@ class _HomeScreenState extends State<HomeScreen> {
                     mainAxisSpacing: 16,
                     childAspectRatio: itemWidth / itemHeight,
                   ),
-                  itemCount: _categories.length,
+                  itemCount: categories.length,
                   itemBuilder: (context, index) {
-                    final item = _categories[index];
+                    final item = categories[index];
                     return _CategoryCard(
                       width: itemWidth,
                       title: item['title']!,
@@ -699,7 +1650,7 @@ class _HomeScreenState extends State<HomeScreen> {
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 child: _CartTopBar(
-                  title: '\u041a\u043e\u0440\u0437\u0438\u043d\u0430',
+                  title: _t('cart'),
                   onBack: () {
                     setState(() => _showCart = false);
                   },
@@ -722,9 +1673,9 @@ class _HomeScreenState extends State<HomeScreen> {
                     children: [
                       Expanded(
                         child: _cartItems.isEmpty
-                            ? const Center(
+                            ? Center(
                                 child: Text(
-                                  '\u041a\u043e\u0440\u0437\u0438\u043d\u0430 \u043f\u0443\u0441\u0442\u0430',
+                                  '${_t('cart')} пуста',
                                   style: TextStyle(
                                     fontSize: 16,
                                     fontWeight: FontWeight.w600,
@@ -734,7 +1685,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             : ListView.separated(
                                 padding: const EdgeInsets.only(bottom: 16),
                                 itemCount: _cartItems.length,
-                                separatorBuilder: (_, __) => Container(
+                                separatorBuilder: (_, index) => Container(
                                   height: 1,
                                   margin: const EdgeInsets.symmetric(vertical: 12),
                                   color: Colors.white.withValues(alpha: 0.35),
@@ -990,6 +1941,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                         _showAuthRequiredDialog();
                                         return;
                                       }
+                                      _openCheckout();
                                     },
                               style: ElevatedButton.styleFrom(
                                 backgroundColor: const Color(0xFF6FB833),
@@ -1022,6 +1974,637 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       _cartItems.removeWhere((item) => item['selected'] == true);
     });
+    _persistProfileData();
+  }
+
+  void _openCheckout() {
+    final selectedItems = _cartItems
+        .where((item) => item['selected'] == true)
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+    if (selectedItems.isEmpty) return;
+    setState(() {
+      _checkoutItems = selectedItems;
+      _checkoutOrderType = _CheckoutOrderType.delivery;
+      _checkoutPaymentMethod = _CheckoutPaymentMethod.card;
+      _checkoutUseBonus = false;
+      _checkoutBonusController.clear();
+      _checkoutCommentController.clear();
+      _checkoutAddress = _userAddresses.isNotEmpty ? _userAddresses.first : null;
+      _checkoutPickupPoint = null;
+      _showCheckout = true;
+      _showCart = false;
+    });
+  }
+
+  Widget _buildCheckoutContent(double contentWidth) {
+    final subtotal = _checkoutItems.fold<int>(
+      0,
+      (sum, item) => sum + ((item['price'] as int) * (item['qty'] as int)),
+    );
+    final delivery = _checkoutOrderType == _CheckoutOrderType.delivery &&
+            _checkoutItems.isNotEmpty
+        ? 10000
+        : 0;
+    final bonusInput = int.tryParse(_checkoutBonusController.text) ?? 0;
+    final bonusAvailable = _bonusPoints;
+    final bonusApplied = _checkoutUseBonus
+        ? bonusInput.clamp(0, bonusAvailable).clamp(0, subtotal)
+        : 0;
+    final total = subtotal + delivery - bonusApplied;
+    final hasPlace = _checkoutOrderType == _CheckoutOrderType.delivery
+        ? ((_checkoutAddress ?? '').trim().isNotEmpty)
+        : ((_checkoutPickupPoint ?? '').trim().isNotEmpty);
+    final canConfirm = _checkoutItems.isNotEmpty && hasPlace && !_isCheckoutSubmitting;
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 20),
+          child: Center(
+            child: SizedBox(
+              width: contentWidth,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: _CartTopBar(
+                  title: 'Оформление',
+                  onBack: () => setState(() => _showCheckout = false),
+                  onClear: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        Expanded(
+          child: Center(
+            child: SizedBox(
+              width: contentWidth,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                child: Column(
+                  children: [
+                    Expanded(
+                      child: ListView(
+                        padding: EdgeInsets.zero,
+                        children: [
+                          _checkoutCard(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  'Тип заказа',
+                                  style: TextStyle(
+                                    color: Color(0xFF8C0F16),
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(height: 12),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: _checkoutSegmentButton(
+                                        label: 'Доставка',
+                                        selected: _checkoutOrderType ==
+                                            _CheckoutOrderType.delivery,
+                                        onTap: () => setState(() {
+                                          _checkoutOrderType =
+                                              _CheckoutOrderType.delivery;
+                                        }),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: _checkoutSegmentButton(
+                                        label: 'Самовывоз',
+                                        selected: _checkoutOrderType ==
+                                            _CheckoutOrderType.pickup,
+                                        onTap: () => setState(() {
+                                          _checkoutOrderType =
+                                              _CheckoutOrderType.pickup;
+                                        }),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 12),
+                                _checkoutSelectTile(
+                                  label: _checkoutOrderType ==
+                                          _CheckoutOrderType.delivery
+                                      ? (_checkoutAddress?.isNotEmpty == true
+                                          ? _addressTitle(_checkoutAddress!)
+                                          : 'Выберите адрес доставки')
+                                      : (_checkoutPickupPoint?.isNotEmpty == true
+                                          ? _checkoutPickupPoint!
+                                          : 'Выберите пункт самовывоза'),
+                                  onTap: _checkoutOrderType ==
+                                          _CheckoutOrderType.delivery
+                                      ? _selectCheckoutAddress
+                                      : _selectCheckoutPickup,
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          _checkoutCard(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  'Способ оплаты',
+                                  style: TextStyle(
+                                    color: Color(0xFF8C0F16),
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(height: 12),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: _checkoutSegmentButton(
+                                        label: 'Картой',
+                                        selected: _checkoutPaymentMethod ==
+                                            _CheckoutPaymentMethod.card,
+                                        onTap: () => setState(() {
+                                          _checkoutPaymentMethod =
+                                              _CheckoutPaymentMethod.card;
+                                        }),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: _checkoutSegmentButton(
+                                        label: 'Наличными',
+                                        selected: _checkoutPaymentMethod ==
+                                            _CheckoutPaymentMethod.cash,
+                                        onTap: () => setState(() {
+                                          _checkoutPaymentMethod =
+                                              _CheckoutPaymentMethod.cash;
+                                        }),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 12),
+                                SwitchListTile(
+                                  value: _checkoutUseBonus,
+                                  activeThumbColor: const Color(0xFF6FB833),
+                                  contentPadding: EdgeInsets.zero,
+                                  title: const Text(
+                                    'Использовать бонусы',
+                                    style: TextStyle(
+                                      color: Color(0xFF8C0F16),
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  onChanged: (v) {
+                                    setState(() {
+                                      _checkoutUseBonus = v;
+                                      if (!v) _checkoutBonusController.clear();
+                                    });
+                                  },
+                                ),
+                                if (_checkoutUseBonus) ...[
+                                  const SizedBox(height: 6),
+                                  _checkoutInput(
+                                    controller: _checkoutBonusController,
+                                    hint: 'Сумма бонусов (доступно $_bonusPoints)',
+                                    keyboardType: TextInputType.number,
+                                    onChanged: (_) => setState(() {}),
+                                  ),
+                                ],
+                                const SizedBox(height: 10),
+                                const Text(
+                                  'Комментарий к заказу',
+                                  style: TextStyle(
+                                    color: Color(0xFF8C0F16),
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                _checkoutInput(
+                                  controller: _checkoutCommentController,
+                                  hint: 'Комментарий',
+                                  minLines: 3,
+                                  maxLines: 5,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 18,
+                        vertical: 16,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(18),
+                      ),
+                      child: Column(
+                        children: [
+                          _CartTotalRow(
+                            label: 'Товары',
+                            value: _formatMoney(subtotal),
+                          ),
+                          if (_checkoutOrderType == _CheckoutOrderType.delivery) ...[
+                            const Divider(height: 18, color: Color(0xFFE8E1DE)),
+                            _CartTotalRow(
+                              label: 'Доставка',
+                              value: _formatMoney(delivery),
+                            ),
+                          ],
+                          if (_checkoutUseBonus) ...[
+                            const Divider(height: 18, color: Color(0xFFE8E1DE)),
+                            _CartTotalRow(
+                              label: 'Скидка бонусами',
+                              value: '-${_formatMoney(bonusApplied)}',
+                            ),
+                          ],
+                          const Divider(height: 22, color: Color(0xFFE8E1DE)),
+                          _CartTotalRow(
+                            label: 'Итого',
+                            value: _formatMoney(total),
+                            isBold: true,
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      height: 50,
+                      child: ElevatedButton(
+                        onPressed: canConfirm ? _confirmCheckoutOrder : null,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF6FB833),
+                          foregroundColor: Colors.white,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                        ),
+                        child: Text(
+                          _isCheckoutSubmitting ? 'Оформляем...' : 'Подтвердить заказ',
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _checkoutCard({required Widget child}) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF7F3F1),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: child,
+    );
+  }
+
+  Widget _checkoutSegmentButton({
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return SizedBox(
+      height: 42,
+      child: Material(
+        color: selected ? const Color(0xFF6FB833) : Colors.white,
+        borderRadius: BorderRadius.circular(10),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(10),
+          onTap: onTap,
+          child: Center(
+            child: Text(
+              label,
+              style: TextStyle(
+                color: selected ? Colors.white : const Color(0xFF8C0F16),
+                fontWeight: FontWeight.w700,
+                fontSize: 13,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _checkoutSelectTile({
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return SizedBox(
+      height: 46,
+      child: Material(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(10),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(10),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Color(0xFF8C0F16),
+                      fontWeight: FontWeight.w600,
+                      fontSize: 13,
+                    ),
+                  ),
+                ),
+                const Icon(
+                  Icons.keyboard_arrow_down_rounded,
+                  color: Color(0xFF8C0F16),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _checkoutInput({
+    required TextEditingController controller,
+    required String hint,
+    TextInputType? keyboardType,
+    int minLines = 1,
+    int maxLines = 1,
+    ValueChanged<String>? onChanged,
+  }) {
+    return Material(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(10),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        child: TextField(
+          controller: controller,
+          keyboardType: keyboardType,
+          minLines: minLines,
+          maxLines: maxLines,
+          onChanged: onChanged,
+          style: const TextStyle(
+            color: Color(0xFF8C0F16),
+            fontWeight: FontWeight.w600,
+            fontSize: 13,
+          ),
+          decoration: InputDecoration(
+            border: InputBorder.none,
+            hintText: hint,
+            hintStyle: const TextStyle(
+              color: Color(0x998C0F16),
+              fontWeight: FontWeight.w500,
+              fontSize: 13,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _selectCheckoutAddress() async {
+    final displayOptions = _userAddresses.map(_addressTitle).toList();
+    final selected = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      barrierColor: Colors.black.withValues(alpha: 0.35),
+      builder: (context) {
+        return _SimplePickerSheet(
+          title: 'Адрес доставки',
+          options: displayOptions,
+          emptyLabel: 'Адресов пока нет',
+          addLabel: 'Добавить адрес',
+          onAddTap: () async {
+            Navigator.pop(context);
+            await _showAddAddressDialog();
+          },
+        );
+      },
+    );
+    if (selected == null || selected.isEmpty) return;
+    final selectedRaw = _userAddresses.firstWhere(
+      (item) => _addressTitle(item) == selected,
+      orElse: () => selected,
+    );
+    setState(() => _checkoutAddress = selectedRaw);
+  }
+
+  Future<void> _selectCheckoutPickup() async {
+    final pickupOptions = _pickupPoints;
+    final selected = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      barrierColor: Colors.black.withValues(alpha: 0.35),
+      builder: (context) {
+        return _SimplePickerSheet(
+          title: 'Пункт самовывоза',
+          options: pickupOptions,
+          emptyLabel: 'Нет пунктов самовывоза',
+        );
+      },
+    );
+    if (selected == null || selected.isEmpty) return;
+    setState(() => _checkoutPickupPoint = selected);
+  }
+
+  Future<void> _confirmCheckoutOrder() async {
+    if (_isCheckoutSubmitting) return;
+    setState(() => _isCheckoutSubmitting = true);
+    final selectedTitles = _checkoutItems
+        .map((e) => (e['title'] as String?) ?? '')
+        .where((e) => e.isNotEmpty)
+        .toSet();
+    final goodsTotal = _checkoutItems.fold<int>(
+      0,
+      (sum, item) => sum + ((item['price'] as int) * (item['qty'] as int)),
+    );
+    final delivery = _checkoutOrderType == _CheckoutOrderType.delivery ? 10000 : 0;
+    final bonusInput = int.tryParse(_checkoutBonusController.text) ?? 0;
+    final bonusApplied = _checkoutUseBonus
+        ? bonusInput.clamp(0, _bonusPoints).clamp(0, goodsTotal)
+        : 0;
+    final total = goodsTotal + delivery - bonusApplied;
+
+    int? createdOrderId;
+    if (_customerId != null) {
+      createdOrderId = await _createOrderApi(
+        customerId: _customerId!,
+        customerName: _userFullName,
+        customerPhone: _normalizePhone(_userPhone),
+        bonusUsed: bonusApplied,
+      );
+    }
+    if (!mounted) return;
+
+    final orderNumber = createdOrderId != null
+        ? '#$createdOrderId'
+        : '#${1500 + _activeOrders.length + _orderHistory.length + 1}';
+    setState(() {
+      _activeOrders.insert(0, {
+        'number': orderNumber,
+        'status': 'paid',
+        'total': _formatMoney(total),
+        'date': _formatOrderDate(DateTime.now()),
+        'items_count': _checkoutItems.length.toString(),
+      });
+
+      if (_customerId == null) {
+        final earned = goodsTotal ~/ 100;
+        _bonusPoints = (_bonusPoints - bonusApplied).clamp(0, 1 << 30) + earned;
+        if (bonusApplied > 0) {
+          _bonusHistory.insert(0, {
+            'title': '${_t('bonus_spent_order')} $orderNumber',
+            'points': '-$bonusApplied',
+            'positive': false,
+          });
+        }
+        if (earned > 0) {
+          _bonusHistory.insert(0, {
+            'title': '${_t('bonus_earned_order')} $orderNumber',
+            'points': '+$earned',
+            'positive': true,
+          });
+        }
+      }
+
+      _cartItems.removeWhere((item) {
+        final title = (item['title'] as String?) ?? '';
+        return selectedTitles.contains(title) && item['selected'] == true;
+      });
+      _checkoutItems = [];
+      _showCheckout = false;
+      _showCart = false;
+      _isCheckoutSubmitting = false;
+    });
+    if (_customerId != null) {
+      await _loadOrdersFromApi(_customerId!);
+      await _loadBonusFromApi(_customerId!);
+    }
+    _persistProfileData();
+    _showCheckoutSuccessDialog(orderNumber);
+  }
+
+  Future<void> _showCheckoutSuccessDialog(String orderNumber) async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) {
+        return AlertDialog(
+          backgroundColor: const Color(0xFFF7F3F1),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+          title: Text(
+            _t('order_success_title'),
+            style: const TextStyle(
+              color: Color(0xFF8C0F16),
+              fontWeight: FontWeight.w700,
+              fontSize: 20,
+            ),
+          ),
+          content: Text(
+            '${_t('order_success_subtitle')} $orderNumber',
+            style: const TextStyle(
+              color: Color(0xFF8C0F16),
+              fontSize: 14,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+          actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          actions: [
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton(
+                onPressed: () {
+                  Navigator.of(ctx).pop();
+                  if (!mounted) return;
+                  setState(() {
+                    _selectedIndex = 2;
+                    _profilePage = _ProfilePage.orders;
+                    _showCart = false;
+                    _showCheckout = false;
+                  });
+                },
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF6FB833),
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                child: Text(_t('to_orders')),
+              ),
+            ),
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton(
+                onPressed: () {
+                  Navigator.of(ctx).pop();
+                  if (!mounted) return;
+                  setState(() {
+                    _selectedIndex = 0;
+                    _profilePage = _ProfilePage.main;
+                    _showCart = false;
+                    _showCheckout = false;
+                  });
+                },
+                style: OutlinedButton.styleFrom(
+                  side: const BorderSide(color: Color(0xFF8C0F16)),
+                  foregroundColor: const Color(0xFF8C0F16),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                child: Text(_t('to_home')),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  String _addressTitle(String raw) {
+    final value = raw.trim();
+    if (value.isEmpty) return 'Адрес';
+    if (RegExp(r'^\?+$').hasMatch(value)) return 'Адрес';
+    final idx = value.indexOf(':');
+    if (idx <= 0) return value;
+    return value.substring(0, idx).trim();
+  }
+
+  String _addressDetails(String raw) {
+    final value = raw.trim();
+    if (value.isEmpty) return '';
+    if (RegExp(r'^\?+$').hasMatch(value)) return '';
+    final idx = value.indexOf(':');
+    if (idx < 0 || idx + 1 >= value.length) return value;
+    return value.substring(idx + 1).trim();
   }
 
   String _formatMoney(int value) {
@@ -1035,6 +2618,15 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     }
     return '${buf.toString()} \u0441\u0443\u043c';
+  }
+
+  String _formatOrderDate(DateTime dt) {
+    final day = dt.day.toString().padLeft(2, '0');
+    final month = dt.month.toString().padLeft(2, '0');
+    final year = dt.year.toString();
+    final hour = dt.hour.toString().padLeft(2, '0');
+    final minute = dt.minute.toString().padLeft(2, '0');
+    return '$day.$month.$year $hour:$minute';
   }
 
   int _parsePrice(String rawPrice) {
@@ -1067,8 +2659,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
       _cartItems.add({
         'title': title,
-        'subtitle': _selectedCategoryTitle ?? '\u0422\u043e\u0432\u0430\u0440',
+        'title_ru': product['title_ru'] ?? product['title'] ?? '',
+        'title_uz': product['title_uz'] ?? product['title'] ?? '',
+        'subtitle': _selectedCategoryTitle ?? _t('product'),
         'price': _parsePrice(product['price'] ?? '0'),
+        'product_id': int.tryParse(product['id'] ?? '') ?? 0,
         'qty': 1,
         'selected': true,
         'image': product['image'] ?? '',
@@ -1096,10 +2691,89 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       _selectedIndex = 1;
       _selectedCategoryTitle = title;
+      _productsSearchController.clear();
+      _categoryProducts.clear();
+      _isCategoryLoading = true;
       _showCart = false;
+      _showCheckout = false;
       _showAuth = false;
       _showRegister = false;
     });
+    unawaited(_loadCategoryProducts(title));
+  }
+
+  Future<void> _loadCategoryProducts(String title) async {
+    final category = _categories.firstWhere(
+      (item) =>
+          _localText(item, 'title') == title ||
+          (item['title'] ?? '') == title ||
+          (item['title_ru'] ?? '') == title ||
+          (item['title_uz'] ?? '') == title,
+      orElse: () => <String, String>{},
+    );
+    final categoryId = category['id'] ?? '';
+    if (categoryId.isEmpty) {
+      if (!mounted) return;
+      setState(() => _isCategoryLoading = false);
+      return;
+    }
+
+    try {
+      final response = await http
+          .get(
+            _apiUri('/api/public/categories/$categoryId/products'),
+            headers: _apiHeaders(),
+          )
+          .timeout(const Duration(seconds: 12));
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        if (!mounted) return;
+        setState(() => _isCategoryLoading = false);
+        return;
+      }
+      final body = jsonDecode(response.body) as Map<String, dynamic>;
+      final items = (body['items'] as List<dynamic>? ?? const []);
+      final parsed = items
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .where((row) => (row['is_active'] ?? 1) == 1)
+          .map((row) {
+            final images = (row['images'] as List<dynamic>? ?? const []);
+            final imageUrls = images
+                .map((e) => _absoluteUrl(e.toString()))
+                .where((url) => url.isNotEmpty)
+                .toList(growable: false);
+            final image = imageUrls.isNotEmpty ? imageUrls.first : '';
+            final rawPrice = row['price'];
+            final priceValue = rawPrice is num
+                ? rawPrice
+                : num.tryParse(rawPrice?.toString() ?? '0') ?? 0;
+            return <String, String>{
+              'id': (row['id'] ?? '').toString(),
+              'category_id': (row['category_id'] ?? categoryId).toString(),
+              'title_ru': (row['title_ru'] ?? '').toString(),
+              'title_uz': (row['title_uz'] ?? '').toString(),
+              'title': (row['title_ru'] ?? '').toString(),
+              'subtitle_ru': (row['description_text_ru'] ?? '').toString(),
+              'subtitle_uz': (row['description_text_uz'] ?? '').toString(),
+              'subtitle': (row['description_text_ru'] ?? '').toString(),
+              'price': _formatSum(priceValue),
+              'image': image,
+              'images': imageUrls.join('|||'),
+            };
+          })
+          .where((row) => (row['title_ru'] ?? '').isNotEmpty)
+          .toList(growable: false);
+      if (!mounted) return;
+      setState(() {
+        _categoryProducts
+          ..clear()
+          ..addAll(parsed);
+        _isCategoryLoading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _isCategoryLoading = false);
+    }
   }
 
   void _openProduct(Map<String, String> product) {
@@ -1108,6 +2782,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _detailPage = 0;
       _isImageFullscreen = false;
       _showCart = false;
+      _showCheckout = false;
       _showAuth = false;
       _showRegister = false;
     });
@@ -1118,18 +2793,8 @@ class _HomeScreenState extends State<HomeScreen> {
       _showCart = true;
       _showAuth = false;
       _showRegister = false;
+      _showCheckout = false;
       _selectedProduct = null;
-    });
-  }
-
-  void _openAuthForCheckout() {
-    setState(() {
-      _showAuth = true;
-      _showRegister = false;
-      _showCart = false;
-      _selectedProduct = null;
-      _authOpenedFromCheckout = true;
-      _authError = null;
     });
   }
 
@@ -1138,6 +2803,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _showRegister = true;
       _showAuth = false;
       _showCart = false;
+      _showCheckout = false;
       _selectedProduct = null;
       _authOpenedFromCheckout = true;
       _authError = null;
@@ -1162,7 +2828,7 @@ class _HomeScreenState extends State<HomeScreen> {
       BuildContext dialogContext,
       void Function(void Function()) setDialogState,
     ) async {
-      final phone = _phoneController.text.trim();
+      final phone = _normalizePhone(_phoneController.text.trim());
       final password = _passwordController.text;
 
       if (!_isValidPhone(phone)) {
@@ -1176,14 +2842,24 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
       }
 
+      final loginResult = await _loginApi(phone: phone, password: password);
+      if (loginResult == null) {
+        setDialogState(() => localError = 'Неверный номер или пароль');
+        return;
+      }
       if (!mounted) return;
       setState(() {
         _isAuthorized = true;
-        _userPhone = phone;
+        _customerId = loginResult['id'] as int?;
+        _userFullName = (loginResult['name'] ?? '').toString();
+        _userPhone = (loginResult['phone'] ?? phone).toString();
         _authOpenedFromCheckout = false;
         _authError = null;
       });
       _passwordController.clear();
+      await _syncAuthorizedData();
+      await _persistProfileData();
+      if (!dialogContext.mounted) return;
       Navigator.of(dialogContext).pop();
     }
 
@@ -1192,7 +2868,7 @@ class _HomeScreenState extends State<HomeScreen> {
       void Function(void Function()) setDialogState,
     ) async {
       final fullName = _registerNameController.text.trim();
-      final phone = _registerPhoneController.text.trim();
+      final phone = _normalizePhone(_registerPhoneController.text.trim());
       final password = _registerPasswordController.text;
 
       if (fullName.isEmpty) {
@@ -1210,15 +2886,33 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
       }
 
+      final createdId = await _registerApi(
+        name: fullName,
+        phone: phone,
+        password: password,
+      );
+      if (createdId == null) {
+        setDialogState(() => localError = 'Не удалось зарегистрироваться');
+        return;
+      }
+      final loginResult = await _loginApi(phone: phone, password: password);
+      if (loginResult == null) {
+        setDialogState(() => localError = 'Аккаунт создан, но вход не выполнен');
+        return;
+      }
       if (!mounted) return;
       setState(() {
         _isAuthorized = true;
-        _userFullName = fullName;
-        _userPhone = phone;
+        _customerId = (loginResult['id'] as int?) ?? createdId;
+        _userFullName = (loginResult['name'] ?? fullName).toString();
+        _userPhone = (loginResult['phone'] ?? phone).toString();
         _authOpenedFromCheckout = false;
         _authError = null;
       });
       _registerPasswordController.clear();
+      await _syncAuthorizedData();
+      await _persistProfileData();
+      if (!dialogContext.mounted) return;
       Navigator.of(dialogContext).pop();
     }
 
@@ -1250,11 +2944,13 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ],
                   ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
+                  child: SingleChildScrollView(
+                    physics: const ClampingScrollPhysics(),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
                       const Text(
                         'Добро пожаловать',
                         style: TextStyle(
@@ -1492,7 +3188,8 @@ class _HomeScreenState extends State<HomeScreen> {
                             ),
                           ),
                         ),
-                    ],
+                      ],
+                    ),
                   ),
                 );
               },
@@ -1508,8 +3205,231 @@ class _HomeScreenState extends State<HomeScreen> {
     return digits.startsWith('998') && digits.length == 12;
   }
 
-  void _submitLogin() {
-    final phone = _phoneController.text.trim();
+  Future<int?> _registerApi({
+    required String name,
+    required String phone,
+    required String password,
+  }) async {
+    try {
+      final response = await http
+          .post(
+            _apiUri('/api/public/customers'),
+            headers: _apiHeaders(),
+            body: jsonEncode({
+              'name': name,
+              'phone': phone,
+              'password': password,
+            }),
+          )
+          .timeout(const Duration(seconds: 12));
+      if (response.statusCode < 200 || response.statusCode >= 300) return null;
+      final body = jsonDecode(response.body) as Map<String, dynamic>;
+      final id = body['id'];
+      if (id is int) return id;
+      return int.tryParse(id?.toString() ?? '');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> _loginApi({
+    required String phone,
+    required String password,
+  }) async {
+    try {
+      final response = await http
+          .post(
+            _apiUri('/api/public/auth/login'),
+            headers: _apiHeaders(),
+            body: jsonEncode({
+              'phone': phone,
+              'password': password,
+            }),
+          )
+          .timeout(const Duration(seconds: 12));
+      if (response.statusCode < 200 || response.statusCode >= 300) return null;
+      final body = jsonDecode(response.body) as Map<String, dynamic>;
+      final item = body['item'];
+      if (item is! Map) return null;
+      final data = Map<String, dynamic>.from(item);
+      final id = data['id'];
+      data['id'] = id is int ? id : int.tryParse(id?.toString() ?? '');
+      return data;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<int?> _createAddressApi({
+    required int customerId,
+    required String label,
+    required String addressLine,
+    required String comment,
+    required bool isDefault,
+  }) async {
+    try {
+      final response = await http
+          .post(
+            _apiUri('/api/public/customers/$customerId/addresses'),
+            headers: _apiHeaders(),
+            body: jsonEncode({
+              'label': label,
+              'addressLine': addressLine,
+              'comment': comment,
+              'isDefault': isDefault,
+            }),
+          )
+          .timeout(const Duration(seconds: 12));
+      if (response.statusCode < 200 || response.statusCode >= 300) return null;
+      final body = jsonDecode(response.body) as Map<String, dynamic>;
+      final id = body['id'];
+      if (id is int) return id;
+      return int.tryParse(id?.toString() ?? '');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> _updateProfileApi({
+    required int customerId,
+    required String name,
+    required String phone,
+  }) async {
+    try {
+      final response = await http
+          .patch(
+            _apiUri('/api/public/customers/$customerId/profile'),
+            headers: _apiHeaders(),
+            body: jsonEncode({
+              'name': name,
+              'phone': phone,
+            }),
+          )
+          .timeout(const Duration(seconds: 12));
+      return response.statusCode >= 200 && response.statusCode < 300;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> _deleteAddressApi({
+    required int customerId,
+    required int addressId,
+  }) async {
+    try {
+      final response = await http
+          .delete(
+            _apiUri('/api/public/customers/$customerId/addresses/$addressId'),
+            headers: _apiHeaders(),
+          )
+          .timeout(const Duration(seconds: 12));
+      return response.statusCode >= 200 && response.statusCode < 300;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> _changePasswordApi({
+    required int customerId,
+    required String currentPassword,
+    required String newPassword,
+  }) async {
+    try {
+      final response = await http
+          .patch(
+            _apiUri('/api/public/customers/$customerId/password'),
+            headers: _apiHeaders(),
+            body: jsonEncode({
+              'currentPassword': currentPassword,
+              'newPassword': newPassword,
+            }),
+          )
+          .timeout(const Duration(seconds: 12));
+      return response.statusCode >= 200 && response.statusCode < 300;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> _deleteAccountApi(int customerId) async {
+    try {
+      final response = await http
+          .delete(
+            _apiUri('/api/public/customers/$customerId'),
+            headers: _apiHeaders(),
+          )
+          .timeout(const Duration(seconds: 12));
+      return response.statusCode >= 200 && response.statusCode < 300;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<int?> _createOrderApi({
+    required int customerId,
+    required String customerName,
+    required String customerPhone,
+    required int bonusUsed,
+  }) async {
+    try {
+      final addressRaw =
+          _checkoutOrderType == _CheckoutOrderType.delivery
+              ? (_checkoutAddress ?? '')
+              : (_checkoutPickupPoint ?? '');
+      final addressLabel = _addressTitle(addressRaw);
+      final addressLine = _addressDetails(addressRaw).isNotEmpty
+          ? _addressDetails(addressRaw)
+          : addressRaw;
+      final addressId = _addressIdByValue[addressRaw];
+
+      final items = _checkoutItems.map((item) {
+        final productIdRaw = item['product_id'];
+        final productId = productIdRaw is int
+            ? productIdRaw
+            : int.tryParse(productIdRaw?.toString() ?? '') ?? 0;
+        return {
+          'productId': productId,
+          'titleRu': (item['title_ru'] ?? item['title'] ?? '').toString(),
+          'titleUz': (item['title_uz'] ?? item['title'] ?? '').toString(),
+          'price': item['price'] as int,
+          'quantity': item['qty'] as int,
+        };
+      }).toList(growable: false);
+
+      final response = await http
+          .post(
+            _apiUri('/api/public/orders'),
+            headers: _apiHeaders(),
+            body: jsonEncode({
+              'customerId': customerId,
+              'customerName': customerName,
+              'customerPhone': customerPhone,
+              if (addressId != null) 'addressId': addressId,
+              'addressLine': addressLine,
+              'addressLabel': addressLabel,
+              'addressComment': '',
+              'comment': _checkoutCommentController.text.trim(),
+              'paymentMethod':
+                  _checkoutPaymentMethod == _CheckoutPaymentMethod.cash
+                      ? 'cash'
+                      : 'card',
+              'bonusUsed': bonusUsed,
+              'items': items,
+            }),
+          )
+          .timeout(const Duration(seconds: 12));
+      if (response.statusCode < 200 || response.statusCode >= 300) return null;
+      final body = jsonDecode(response.body) as Map<String, dynamic>;
+      final id = body['id'];
+      if (id is int) return id;
+      return int.tryParse(id?.toString() ?? '');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _submitLogin() async {
+    final phone = _normalizePhone(_phoneController.text.trim());
     final password = _passwordController.text;
 
     if (!_isValidPhone(phone)) {
@@ -1526,9 +3446,18 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
+    final loginResult = await _loginApi(phone: phone, password: password);
+    if (loginResult == null) {
+      setState(() {
+        _authError = 'Неверный номер или пароль';
+      });
+      return;
+    }
     setState(() {
       _isAuthorized = true;
-      _userPhone = phone;
+      _customerId = loginResult['id'] as int?;
+      _userFullName = (loginResult['name'] ?? _userFullName).toString();
+      _userPhone = (loginResult['phone'] ?? phone).toString();
       _showAuth = false;
       _showCart = _authOpenedFromCheckout;
       _authOpenedFromCheckout = false;
@@ -1536,11 +3465,13 @@ class _HomeScreenState extends State<HomeScreen> {
       _obscurePassword = true;
       _passwordController.clear();
     });
+    await _syncAuthorizedData();
+    _persistProfileData();
   }
 
-  void _submitRegister() {
+  Future<void> _submitRegister() async {
     final fullName = _registerNameController.text.trim();
-    final phone = _registerPhoneController.text.trim();
+    final phone = _normalizePhone(_registerPhoneController.text.trim());
     final password = _registerPasswordController.text;
 
     if (fullName.isEmpty) {
@@ -1562,10 +3493,29 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
+    final createdId = await _registerApi(
+      name: fullName,
+      phone: phone,
+      password: password,
+    );
+    if (createdId == null) {
+      setState(() {
+        _authError = 'Не удалось зарегистрироваться';
+      });
+      return;
+    }
+    final loginResult = await _loginApi(phone: phone, password: password);
+    if (loginResult == null) {
+      setState(() {
+        _authError = 'Аккаунт создан, но вход не выполнен';
+      });
+      return;
+    }
     setState(() {
       _isAuthorized = true;
-      _userFullName = fullName;
-      _userPhone = phone;
+      _customerId = (loginResult['id'] as int?) ?? createdId;
+      _userFullName = (loginResult['name'] ?? fullName).toString();
+      _userPhone = (loginResult['phone'] ?? phone).toString();
       _showRegister = false;
       _showCart = _authOpenedFromCheckout;
       _authOpenedFromCheckout = false;
@@ -1573,22 +3523,28 @@ class _HomeScreenState extends State<HomeScreen> {
       _obscureRegisterPassword = true;
       _registerPasswordController.clear();
     });
+    await _syncAuthorizedData();
+    _persistProfileData();
   }
 
   void _logoutAccount() {
     setState(() {
       _isAuthorized = false;
+      _customerId = null;
       _showAuth = false;
       _showRegister = false;
       _authError = null;
       _passwordController.clear();
       _registerPasswordController.clear();
+      _addressIdByValue.clear();
     });
+    _persistProfileData();
   }
 
   void _deleteAccount() {
     setState(() {
       _isAuthorized = false;
+      _customerId = null;
       _userFullName = 'Пользователь';
       _userPhone = '+998';
       _showAuth = false;
@@ -1598,7 +3554,9 @@ class _HomeScreenState extends State<HomeScreen> {
       _registerNameController.clear();
       _registerPhoneController.text = '+998';
       _registerPasswordController.clear();
+      _addressIdByValue.clear();
     });
+    _persistProfileData();
   }
 
   @override
@@ -1608,6 +3566,10 @@ class _HomeScreenState extends State<HomeScreen> {
     _registerNameController.dispose();
     _registerPhoneController.dispose();
     _registerPasswordController.dispose();
+    _checkoutBonusController.dispose();
+    _checkoutCommentController.dispose();
+    _categoriesSearchController.dispose();
+    _productsSearchController.dispose();
     _bannerController.dispose();
     _detailController.dispose();
     super.dispose();
@@ -1621,10 +3583,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final contentWidth = (size.width.clamp(300.0, 384.0).toDouble() + 32)
         .clamp(0, size.width)
         .toDouble();
-    final images = List<String>.generate(
-      3,
-      (_) => product['image'] ?? '',
-    );
+    final images = _productImages(product);
     final detailQty = _getCartQty(product['title'] ?? '');
 
     return Stack(
@@ -1810,12 +3769,9 @@ class _HomeScreenState extends State<HomeScreen> {
                             Expanded(
                               child: SingleChildScrollView(
                                 child: Text(
-                                  '\u0421\u0435\u0439\u0444-\u043a\u043e\u043f\u0438\u043b\u043a\u0430 \u2014 '
-                                  '\u043e\u0442\u043b\u0438\u0447\u043d\u044b\u0439 \u043f\u043e\u0434\u0430\u0440\u043e\u043a '
-                                  '\u0434\u043b\u044f \u0434\u0435\u0442\u0435\u0439. '
-                                  '\u041f\u043e\u043c\u043e\u0433\u0430\u0435\u0442 \u0443\u0447\u0438\u0442\u044c\u0441\u044f '
-                                  '\u043a\u043e\u043f\u0438\u0442\u044c \u0438 \u0431\u0435\u0440\u0435\u0447\u044c '
-                                  '\u0434\u0435\u043d\u044c\u0433\u0438.',
+                                  (product['subtitle'] ?? '').trim().isEmpty
+                                      ? '-'
+                                      : product['subtitle']!,
                                   style: const TextStyle(
                                     fontSize: 12,
                                     height: 1.4,
@@ -2508,13 +4464,18 @@ class _HomeScreenState extends State<HomeScreen> {
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 child: _profilePage == _ProfilePage.main
                     ? _TopBarWithTitle(
-                        title: '???????',
+                        title: _t('profile'),
+                        onLogoTap: _showAboutCompanyDialog,
                         onCartTap: _openCart,
                         hasCartItems: _cartItems.isNotEmpty,
                       )
                     : _TopBarWithBack(
                         title: _profilePageTitle(),
-                        onBack: () => setState(() => _profilePage = _ProfilePage.main),
+                        onBack: () => setState(() {
+                          _profilePage = _profilePage == _ProfilePage.orderDetails
+                              ? _ProfilePage.orders
+                              : _ProfilePage.main;
+                        }),
                         onCartTap: _openCart,
                         hasCartItems: _cartItems.isNotEmpty,
                       ),
@@ -2539,18 +4500,18 @@ class _HomeScreenState extends State<HomeScreen> {
                             mainAxisSize: MainAxisSize.min,
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              const Text(
-                                '?? ???????? ????',
-                                style: TextStyle(
+                              Text(
+                                _t('no_login'),
+                                style: const TextStyle(
                                   color: Colors.white,
                                   fontSize: 21,
                                   fontWeight: FontWeight.w700,
                                 ),
                               ),
                               const SizedBox(height: 8),
-                              const Text(
-                                '??????? ??? ?????????????????, ????? ??????????.',
-                                style: TextStyle(
+                              Text(
+                                _t('continue_auth'),
+                                style: const TextStyle(
                                   color: Colors.white,
                                   fontSize: 14,
                                   fontWeight: FontWeight.w600,
@@ -2570,9 +4531,9 @@ class _HomeScreenState extends State<HomeScreen> {
                                       borderRadius: BorderRadius.circular(10),
                                     ),
                                   ),
-                                  child: const Text(
-                                    '?????',
-                                    style: TextStyle(
+                                  child: Text(
+                                    _t('login'),
+                                    style: const TextStyle(
                                       fontSize: 16,
                                       fontWeight: FontWeight.w700,
                                     ),
@@ -2594,9 +4555,9 @@ class _HomeScreenState extends State<HomeScreen> {
                                       borderRadius: BorderRadius.circular(10),
                                     ),
                                   ),
-                                  child: const Text(
-                                    '??????????????????',
-                                    style: TextStyle(
+                                  child: Text(
+                                    _t('register'),
+                                    style: const TextStyle(
                                       fontSize: 16,
                                       fontWeight: FontWeight.w700,
                                     ),
@@ -2628,15 +4589,17 @@ class _HomeScreenState extends State<HomeScreen> {
   String _profilePageTitle() {
     switch (_profilePage) {
       case _ProfilePage.addresses:
-        return '??? ??????';
+        return _t('addresses');
       case _ProfilePage.orders:
-        return '??? ??????';
+        return _t('orders');
+      case _ProfilePage.orderDetails:
+        return _t('order_details');
       case _ProfilePage.bonuses:
-        return '??? ??????';
+        return _t('bonuses');
       case _ProfilePage.settings:
-        return '?????????';
+        return _t('settings');
       case _ProfilePage.main:
-        return '???????';
+        return _t('profile');
     }
   }
 
@@ -2646,6 +4609,8 @@ class _HomeScreenState extends State<HomeScreen> {
         return _buildAddressesPage();
       case _ProfilePage.orders:
         return _buildOrdersPage();
+      case _ProfilePage.orderDetails:
+        return _buildOrderDetailsPage();
       case _ProfilePage.bonuses:
         return _buildBonusesPage();
       case _ProfilePage.settings:
@@ -2686,7 +4651,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      _userFullName.isEmpty ? '????????????' : _userFullName,
+                      _userFullName.isEmpty ? _t('user') : _userFullName,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
@@ -2710,34 +4675,56 @@ class _HomeScreenState extends State<HomeScreen> {
             ],
           ),
         ),
+        if (_customerId != null) ...[
+          const SizedBox(height: 10),
+          SizedBox(
+            width: double.infinity,
+            height: 42,
+            child: OutlinedButton.icon(
+              onPressed: _showEditProfileDialog,
+              icon: const Icon(Icons.edit_outlined, size: 18),
+              label: Text(
+                _t('edit_profile'),
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: const Color(0xFFF7F3F1),
+                side: const BorderSide(color: Color(0xFFF7F3F1)),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+            ),
+          ),
+        ],
         const SizedBox(height: 12),
         _ProfileMenuRow(
           icon: Icons.location_on_outlined,
-          title: '??? ??????',
+          title: _t('addresses'),
           onTap: () => setState(() => _profilePage = _ProfilePage.addresses),
         ),
         const SizedBox(height: 8),
         _ProfileMenuRow(
           icon: Icons.receipt_long_outlined,
-          title: '??? ??????',
+          title: _t('orders'),
           onTap: () => setState(() => _profilePage = _ProfilePage.orders),
         ),
         const SizedBox(height: 8),
         _ProfileMenuRow(
           icon: Icons.stars_outlined,
-          title: '??? ??????',
+          title: _t('bonuses'),
           onTap: () => setState(() => _profilePage = _ProfilePage.bonuses),
         ),
         const SizedBox(height: 8),
         _ProfileMenuRow(
           icon: Icons.settings_outlined,
-          title: '?????????',
+          title: _t('settings'),
           onTap: () => setState(() => _profilePage = _ProfilePage.settings),
         ),
         const SizedBox(height: 8),
         _ProfileMenuRow(
           icon: Icons.lock_outline_rounded,
-          title: '???????? ??????',
+          title: _t('change_password'),
           onTap: _showChangePasswordDialog,
         ),
         const SizedBox(height: 14),
@@ -2747,9 +4734,9 @@ class _HomeScreenState extends State<HomeScreen> {
           child: ElevatedButton.icon(
             onPressed: _confirmLogout,
             icon: const Icon(Icons.logout_rounded, size: 18),
-            label: const Text(
-              '????? ?? ????????',
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+            label: Text(
+              _t('logout'),
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
             ),
             style: ElevatedButton.styleFrom(
               elevation: 0,
@@ -2768,9 +4755,9 @@ class _HomeScreenState extends State<HomeScreen> {
           child: OutlinedButton.icon(
             onPressed: _confirmDeleteAccount,
             icon: const Icon(Icons.delete_outline_rounded, size: 18),
-            label: const Text(
-              '??????? ???????',
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+            label: Text(
+              _t('delete_account'),
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
             ),
             style: OutlinedButton.styleFrom(
               side: const BorderSide(color: Color(0xFF8C0F16)),
@@ -2789,25 +4776,104 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _buildAddressesPage() {
     return Column(
       children: [
-        ..._userAddresses.map(
-          (address) => Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: _ProfileMenuRow(
-              icon: Icons.location_on_outlined,
-              title: address,
+        if (_userAddresses.isEmpty)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF7F3F1),
+              borderRadius: BorderRadius.circular(12),
             ),
-          ),
-        ),
+            child: Text(
+              _t('no_addresses'),
+              style: const TextStyle(
+                color: Color(0xFF8C0F16),
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          )
+        else
+          ...List.generate(_userAddresses.length, (index) {
+            final address = _userAddresses[index];
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF7F3F1),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 38,
+                      height: 38,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF6FB833).withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: const Icon(
+                        Icons.location_on_outlined,
+                        color: Color(0xFF8C0F16),
+                        size: 20,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _addressTitle(address),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Color(0xFF8C0F16),
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700,
+                              height: 1.2,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _addressDetails(address),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Color(0xB38C0F16),
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              height: 1.2,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      onPressed: () => _confirmDeleteAddress(index),
+                      icon: const Icon(
+                        Icons.delete_outline_rounded,
+                        color: Color(0xFF8C0F16),
+                        size: 22,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }),
         const SizedBox(height: 8),
         SizedBox(
           width: double.infinity,
           height: 46,
           child: ElevatedButton.icon(
-            onPressed: () {},
+            onPressed: _showAddAddressDialog,
             icon: const Icon(Icons.add_location_alt_outlined, size: 18),
-            label: const Text(
-              '???????? ?????',
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+            label: Text(
+              _t('add_address'),
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
             ),
             style: ElevatedButton.styleFrom(
               elevation: 0,
@@ -2824,35 +4890,163 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _buildOrdersPage() {
+    final allOrders = [..._activeOrders, ..._orderHistory];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
-      children: const [
-        _ProfileSectionTitle(title: '? ????????'),
-        SizedBox(height: 8),
-        _OrderTile(number: '#1542', status: '?????????', total: '80.000 ???'),
-        SizedBox(height: 6),
-        _OrderTile(number: '#1537', status: '????????', total: '45.000 ???'),
-        SizedBox(height: 14),
-        _ProfileSectionTitle(title: '??????? ???????'),
-        SizedBox(height: 8),
-        _OrderTile(number: '#1521', status: '????????', total: '120.000 ???'),
-        SizedBox(height: 6),
-        _OrderTile(number: '#1513', status: '????????', total: '35.000 ???'),
+      children: [
+        if (allOrders.isEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 18),
+            child: Center(
+              child: Text(
+                _t('orders_empty'),
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          )
+        else
+          ...allOrders.map(
+          (order) => Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: _OrderTile(
+              number: _safeProfileText(order['number'] ?? ''),
+              statusLabel: _localizedOrderStatusDetailed(order['status'] ?? ''),
+              statusRaw: order['status'] ?? '',
+              date: _safeProfileText(order['date'] ?? ''),
+              total: _safeProfileText(order['total'] ?? '', fallback: _formatMoney(0)),
+              onTap: () => _openOrderDetails(order),
+            ),
+          ),
+        ),
       ],
+    );
+  }
+
+  void _openOrderDetails(Map<String, String> order) {
+    setState(() {
+      _openedOrder = Map<String, String>.from(order);
+      _profilePage = _ProfilePage.orderDetails;
+    });
+  }
+
+  String _displayOrderStatus(String raw) {
+    final value = raw.trim();
+    if (value.isEmpty || RegExp(r'^\?+$').hasMatch(value)) {
+      return _t('order_status_in_progress');
+    }
+    final normalized = value.toLowerCase();
+    if (normalized == 'in_progress' ||
+        normalized == 'processing' ||
+        normalized == 'pending' ||
+        normalized == 'paid' ||
+        normalized == 'accepted' ||
+        normalized == 'in_delivery') {
+      return _t('order_status_in_progress');
+    }
+    if (normalized == 'completed' ||
+        normalized == 'done' ||
+        normalized == 'finished' ||
+        normalized == 'canceled') {
+      return _t('order_status_done');
+    }
+    return value;
+  }
+
+  String _localizedOrderStatusDetailed(String raw) {
+    final normalized = raw.trim().toLowerCase();
+    if (normalized == 'paid' || normalized == 'accepted') {
+      return _t('order_status_accepted');
+    }
+    if (normalized == 'in_delivery' || normalized == 'delivering') {
+      return _t('order_status_delivering');
+    }
+    if (normalized == 'completed' || normalized == 'done' || normalized == 'finished') {
+      return _t('order_status_delivered');
+    }
+    if (normalized == 'canceled' || normalized == 'cancelled') {
+      return _t('order_status_canceled');
+    }
+    return _displayOrderStatus(raw);
+  }
+
+  String _safeProfileText(String raw, {String fallback = '-'}) {
+    final value = raw.trim();
+    if (value.isEmpty || RegExp(r'^\?+$').hasMatch(value)) {
+      return fallback;
+    }
+    return value;
+  }
+
+  Widget _buildOrderDetailsPage() {
+    final order = _openedOrder;
+    if (order == null) {
+      return const SizedBox.shrink();
+    }
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF7F3F1),
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _OrderDetailsRow(label: _t('order_number'), value: _safeProfileText(order['number'] ?? '')),
+          _OrderDetailsRow(label: _t('order_date'), value: _safeProfileText(order['date'] ?? '')),
+          _OrderDetailsRow(
+            label: _t('order_total'),
+            value: _safeProfileText(order['total'] ?? '', fallback: _formatMoney(0)),
+          ),
+          const SizedBox(height: 8),
+          _OrderProgressCard(
+            statusRaw: order['status'] ?? '',
+            acceptedLabel: _t('order_status_accepted'),
+            deliveringLabel: _t('order_status_delivering'),
+            deliveredLabel: _t('order_status_delivered'),
+            canceledLabel: _t('order_status_canceled'),
+          ),
+          const SizedBox(height: 12),
+          Text(
+            _t('order_items_title'),
+            style: const TextStyle(
+              color: Color(0xFF8C0F16),
+              fontSize: 14,
+              fontWeight: FontWeight.w800,
+            ),
+          ),
+          const SizedBox(height: 8),
+          _OrderDetailsRow(
+            label: _t('order_items_count'),
+            value: _safeProfileText(order['items_count'] ?? '0'),
+          ),
+        ],
+      ),
     );
   }
 
   Widget _buildBonusesPage() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
-      children: const [
-        _BonusBalanceCard(points: '1 250'),
-        SizedBox(height: 12),
-        _ProfileSectionTitle(title: '??????? ???????'),
-        SizedBox(height: 8),
-        _BonusHistoryTile(title: '??????? #1542', points: '+120', positive: true),
-        SizedBox(height: 6),
-        _BonusHistoryTile(title: '???????? ?? ????? #1531', points: '-80', positive: false),
+      children: [
+        _BonusBalanceCard(points: '$_bonusPoints'),
+        const SizedBox(height: 12),
+        _ProfileSectionTitle(title: _t('bonus_history')),
+        const SizedBox(height: 8),
+        ..._bonusHistory.map(
+          (item) => Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: _BonusHistoryTile(
+              title: _safeProfileText((item['title'] as String?) ?? ''),
+              points: _safeProfileText((item['points'] as String?) ?? '0'),
+              positive: item['positive'] as bool,
+            ),
+          ),
+        ),
       ],
     );
   }
@@ -2868,103 +5062,468 @@ class _HomeScreenState extends State<HomeScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
-            'Язык приложения',
-            style: TextStyle(
+          Text(
+            _t('language'),
+            style: const TextStyle(
               color: Color(0xFF8C0F16),
               fontSize: 16,
               fontWeight: FontWeight.w700,
             ),
           ),
           const SizedBox(height: 8),
-          RadioListTile<String>(
-            value: 'Русский',
-            groupValue: _selectedLanguage,
-            activeColor: const Color(0xFF8C0F16),
-            title: const Text('Русский', style: TextStyle(color: Color(0xFF8C0F16))),
-            onChanged: (v) {
-              if (v == null) return;
-              setState(() => _selectedLanguage = v);
-            },
-          ),
-          RadioListTile<String>(
-            value: "O'zbekcha",
-            groupValue: _selectedLanguage,
-            activeColor: const Color(0xFF8C0F16),
-            title: const Text("O'zbekcha", style: TextStyle(color: Color(0xFF8C0F16))),
-            onChanged: (v) {
-              if (v == null) return;
-              setState(() => _selectedLanguage = v);
-            },
-          ),
-          RadioListTile<String>(
-            value: 'English',
-            groupValue: _selectedLanguage,
-            activeColor: const Color(0xFF8C0F16),
-            title: const Text('English', style: TextStyle(color: Color(0xFF8C0F16))),
-            onChanged: (v) {
-              if (v == null) return;
-              setState(() => _selectedLanguage = v);
-            },
-          ),
+          _buildLanguageOption('ru', 'Русский'),
+          const SizedBox(height: 8),
+          _buildLanguageOption('uz', "O'zbekcha"),
         ],
       ),
     );
   }
 
-  Future<void> _showChangePasswordDialog() async {
-    final oldController = TextEditingController();
-    final newController = TextEditingController();
+  Widget _buildLanguageOption(String code, String label) {
+    final selected = _selectedLanguage == code;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: () {
+          setState(() => _selectedLanguage = code);
+          _persistProfileData();
+        },
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+          decoration: BoxDecoration(
+            color: selected
+                ? const Color(0xFF8C0F16).withValues(alpha: 0.08)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: selected
+                  ? const Color(0xFF8C0F16)
+                  : const Color(0xFF8C0F16).withValues(alpha: 0.35),
+            ),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                selected ? Icons.radio_button_checked : Icons.radio_button_off,
+                color: const Color(0xFF8C0F16),
+                size: 20,
+              ),
+              const SizedBox(width: 10),
+              Text(
+                label,
+                style: const TextStyle(
+                  color: Color(0xFF8C0F16),
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showEditProfileDialog() async {
+    if (_customerId == null) return;
+    final nameController = TextEditingController(text: _userFullName);
+    final phoneController = TextEditingController(
+      text: _normalizePhone(_userPhone),
+    );
+    String? errorText;
+
     await showDialog<void>(
       context: context,
       barrierDismissible: true,
       builder: (context) {
-        return AlertDialog(
-          backgroundColor: const Color(0xFFF7F3F1),
-          title: const Text(
-            '???????? ??????',
-            style: TextStyle(color: Color(0xFF8C0F16), fontWeight: FontWeight.w700),
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: oldController,
-                obscureText: true,
-                decoration: const InputDecoration(labelText: '?????? ??????'),
+        return StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            backgroundColor: const Color(0xFFF7F3F1),
+            title: Text(
+              _t('edit_profile'),
+              style: const TextStyle(
+                color: Color(0xFF8C0F16),
+                fontWeight: FontWeight.w700,
               ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: newController,
-                obscureText: true,
-                decoration: const InputDecoration(labelText: '????? ??????'),
+            ),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: nameController,
+                  decoration: InputDecoration(labelText: _t('full_name')),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: phoneController,
+                  keyboardType: TextInputType.phone,
+                  inputFormatters: const [_uzPhoneFormatter],
+                  decoration: const InputDecoration(labelText: 'Phone'),
+                ),
+                if (errorText != null) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    errorText!,
+                    style: const TextStyle(
+                      color: Color(0xFF8C0F16),
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: Text(_t('cancel')),
+              ),
+              TextButton(
+                onPressed: () async {
+                  final name = nameController.text.trim();
+                  final phone = _normalizePhone(phoneController.text.trim());
+                  if (name.isEmpty) {
+                    setDialogState(() => errorText = _t('full_name'));
+                    return;
+                  }
+                  if (!_isValidPhone(phone)) {
+                    setDialogState(() => errorText = _t('phone_invalid'));
+                    return;
+                  }
+                  final ok = await _updateProfileApi(
+                    customerId: _customerId!,
+                    name: name,
+                    phone: phone,
+                  );
+                  if (!ok) {
+                    setDialogState(() => errorText = _t('profile_save_error'));
+                    return;
+                  }
+                  if (!mounted) return;
+                  setState(() {
+                    _userFullName = name;
+                    _userPhone = phone;
+                  });
+                  await _persistProfileData();
+                  if (!context.mounted) return;
+                  Navigator.pop(context);
+                },
+                child: Text(_t('save')),
               ),
             ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('??????'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('?????????'),
-            ),
-          ],
         );
       },
     );
+  }
+
+  Future<void> _showChangePasswordDialog() async {
+    if (_customerId == null) return;
+    final oldController = TextEditingController();
+    final newController = TextEditingController();
+    String? errorText;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      builder: (context) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            backgroundColor: const Color(0xFFF7F3F1),
+            title: const Text(
+              '\u0418\u0437\u043c\u0435\u043d\u0438\u0442\u044c \u043f\u0430\u0440\u043e\u043b\u044c',
+              style: TextStyle(color: Color(0xFF8C0F16), fontWeight: FontWeight.w700),
+            ),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: oldController,
+                  obscureText: true,
+                  decoration: const InputDecoration(labelText: '\u0421\u0442\u0430\u0440\u044b\u0439 \u043f\u0430\u0440\u043e\u043b\u044c'),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: newController,
+                  obscureText: true,
+                  decoration: const InputDecoration(labelText: '\u041d\u043e\u0432\u044b\u0439 \u043f\u0430\u0440\u043e\u043b\u044c'),
+                ),
+                if (errorText != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    errorText!,
+                    style: const TextStyle(
+                      color: Color(0xFF8C0F16),
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('\u041e\u0442\u043c\u0435\u043d\u0430'),
+              ),
+              TextButton(
+                onPressed: () async {
+                  final currentPassword = oldController.text.trim();
+                  final newPassword = newController.text.trim();
+                  if (currentPassword.isEmpty || newPassword.length < 4) {
+                    setDialogState(() {
+                      errorText = 'Проверьте данные';
+                    });
+                    return;
+                  }
+                  final ok = await _changePasswordApi(
+                    customerId: _customerId!,
+                    currentPassword: currentPassword,
+                    newPassword: newPassword,
+                  );
+                  if (!ok) {
+                    setDialogState(() {
+                      errorText = 'Не удалось изменить пароль';
+                    });
+                    return;
+                  }
+                  if (!context.mounted) return;
+                  Navigator.pop(context);
+                },
+                child: const Text('\u0421\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _showAddAddressDialog() async {
+    final titleController = TextEditingController();
+    final addressController = TextEditingController();
+    final commentController = TextEditingController();
+    final newAddress = await showDialog<String>(
+      context: context,
+      barrierDismissible: true,
+      builder: (context) {
+        String? errorText;
+        return StatefulBuilder(
+          builder: (context, setDialogState) => Dialog(
+            backgroundColor: Colors.transparent,
+            insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+            child: SingleChildScrollView(
+              child: Container(
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF7F3F1),
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text(
+                      'Новый адрес',
+                      style: TextStyle(
+                        color: Color(0xFF8C0F16),
+                        fontSize: 20,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      height: 190,
+                      width: double.infinity,
+                      child: _AddressMapPicker(
+                        addressController: addressController,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    _buildAddressInputField(
+                      controller: titleController,
+                      hint: 'Название адреса',
+                    ),
+                    const SizedBox(height: 10),
+                    _buildAddressInputField(
+                      controller: addressController,
+                      hint: 'Введите адрес',
+                    ),
+                    const SizedBox(height: 10),
+                    _buildAddressInputField(
+                      controller: commentController,
+                      hint: 'Комментарий (необязательно)',
+                    ),
+                    if (errorText != null) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        errorText!,
+                        style: const TextStyle(
+                          color: Color(0xFF8C0F16),
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 14),
+                    SizedBox(
+                      height: 44,
+                      width: double.infinity,
+                      child: ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF6FB833),
+                          foregroundColor: Colors.white,
+                          elevation: 0,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                        onPressed: () {
+                          final title = titleController.text.trim();
+                          final address = addressController.text.trim();
+                          if (title.isEmpty || address.isEmpty) {
+                            setDialogState(() => errorText = 'Заполните название и адрес');
+                            return;
+                          }
+                          final comment = commentController.text.trim();
+                          final result = comment.isEmpty
+                              ? '$title: $address'
+                              : '$title: $address ($comment)';
+                          Navigator.pop(context, result);
+                        },
+                        child: const Text(
+                          'Сохранить',
+                          style: TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+    if (newAddress == null || newAddress.isEmpty) return;
+    final parts = newAddress.split(':');
+    final label = parts.isNotEmpty ? parts.first.trim() : '';
+    final lineRaw = parts.length > 1 ? parts.sublist(1).join(':').trim() : '';
+    final hasComment = lineRaw.endsWith(')') && lineRaw.contains('(');
+    final comment = hasComment
+        ? lineRaw.substring(lineRaw.lastIndexOf('(') + 1, lineRaw.length - 1)
+        : '';
+    final addressLine = hasComment
+        ? lineRaw.substring(0, lineRaw.lastIndexOf('(')).trim()
+        : lineRaw;
+
+    int? createdAddressId;
+    if (_customerId != null) {
+      createdAddressId = await _createAddressApi(
+        customerId: _customerId!,
+        label: label,
+        addressLine: addressLine,
+        comment: comment,
+        isDefault: _userAddresses.isEmpty,
+      );
+    }
+
+    if (createdAddressId != null && _customerId != null) {
+      await _loadAddressesFromApi(_customerId!);
+    } else {
+      setState(() {
+        _userAddresses.add(newAddress);
+        if (createdAddressId != null) {
+          _addressIdByValue[newAddress] = createdAddressId;
+        }
+      });
+    }
+    _persistProfileData();
+  }
+
+  Widget _buildAddressInputField({
+    required TextEditingController controller,
+    required String hint,
+  }) {
+    return Container(
+      height: 48,
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFF8C0F16), width: 1.4),
+      ),
+      alignment: Alignment.center,
+      child: TextField(
+        controller: controller,
+        style: const TextStyle(
+          color: Color(0xFF8C0F16),
+          fontSize: 15,
+          fontWeight: FontWeight.w600,
+        ),
+        decoration: InputDecoration(
+          isDense: true,
+          border: InputBorder.none,
+          hintText: hint,
+          hintStyle: const TextStyle(
+            color: Color(0xFF8C0F16),
+            fontSize: 15,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _confirmDeleteAddress(int index) async {
+    if (index < 0 || index >= _userAddresses.length) return;
+    final raw = _userAddresses[index];
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Удалить адрес?'),
+        content: const Text('Адрес будет удален из сохраненных.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Отмена'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Удалить'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final addressId = _addressIdByValue[raw];
+    if (_customerId != null && addressId != null) {
+      final deleted = await _deleteAddressApi(
+        customerId: _customerId!,
+        addressId: addressId,
+      );
+      if (deleted) {
+        await _loadAddressesFromApi(_customerId!);
+      } else {
+        return;
+      }
+    } else {
+      setState(() {
+        _userAddresses.removeAt(index);
+        _addressIdByValue.remove(raw);
+      });
+    }
+    _persistProfileData();
   }
 
   Future<void> _confirmLogout() async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('????? ?? ?????????'),
-        content: const Text('??????????? ????????.'),
+        title: const Text('\u0412\u044b\u0439\u0442\u0438 \u0438\u0437 \u0430\u043a\u043a\u0430\u0443\u043d\u0442\u0430?'),
+        content: const Text('\u041f\u043e\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u0435 \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0435.'),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('??????')),
-          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('?????')),
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('\u041e\u0442\u043c\u0435\u043d\u0430')),
+          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('\u0412\u044b\u0439\u0442\u0438')),
         ],
       ),
     );
@@ -2975,15 +5534,164 @@ class _HomeScreenState extends State<HomeScreen> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('??????? ????????'),
-        content: const Text('??? ???????? ?????? ????????.'),
+        title: const Text('\u0423\u0434\u0430\u043b\u0438\u0442\u044c \u0430\u043a\u043a\u0430\u0443\u043d\u0442?'),
+        content: const Text('\u042d\u0442\u043e \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0435 \u043d\u0435\u043b\u044c\u0437\u044f \u043e\u0442\u043c\u0435\u043d\u0438\u0442\u044c.'),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('??????')),
-          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('???????')),
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('\u041e\u0442\u043c\u0435\u043d\u0430')),
+          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('\u0423\u0434\u0430\u043b\u0438\u0442\u044c')),
         ],
       ),
     );
-    if (ok == true) _deleteAccount();
+    if (ok != true) return;
+    if (_customerId != null) {
+      final deleted = await _deleteAccountApi(_customerId!);
+      if (!deleted) return;
+    }
+    _deleteAccount();
+  }
+
+  Future<void> _showAboutCompanyDialog() async {
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      builder: (dialogContext) {
+        return Dialog(
+          backgroundColor: Colors.transparent,
+          insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+          child: Container(
+            decoration: BoxDecoration(
+              color: const Color(0xFFF7F3F1),
+              borderRadius: BorderRadius.circular(20),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x1A000000),
+                  blurRadius: 20,
+                  offset: Offset(0, 8),
+                ),
+              ],
+            ),
+            padding: const EdgeInsets.fromLTRB(18, 18, 18, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 112,
+                  height: 112,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF8C0F16),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Image.asset(
+                    'assets/icons/logo_v3.png',
+                    fit: BoxFit.contain,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                  'О компании',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF8C0F16),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  _companyDescription.isEmpty
+                      ? 'Tomir'
+                      : _companyDescription,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xCC8C0F16),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                _AboutCompanyLine(
+                  label: 'Название:',
+                  value: _companyName.isEmpty ? '-' : _companyName,
+                ),
+                _AboutCompanyLine(
+                  label: 'Адрес:',
+                  value: _companyAddress.isEmpty ? '-' : _companyAddress,
+                ),
+                _AboutCompanyLine(
+                  label: 'Телефон:',
+                  value: _companyPhone.isEmpty ? '-' : _companyPhone,
+                ),
+                _AboutCompanyLine(
+                  label: 'Время работы:',
+                  value: _companyWorkTime.isEmpty ? '-' : _companyWorkTime,
+                ),
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    Expanded(
+                      child: SizedBox(
+                        height: 44,
+                        child: ElevatedButton.icon(
+                          onPressed: () => _openExternalLink(
+                            'https://instagram.com/tomir.uz',
+                          ),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFFE1306C),
+                            foregroundColor: Colors.white,
+                            elevation: 0,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          icon: const Icon(Icons.camera_alt_outlined, size: 18),
+                          label: const Text(
+                            'Instagram',
+                            style: TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: SizedBox(
+                        height: 44,
+                        child: ElevatedButton.icon(
+                          onPressed: () => _openExternalLink(
+                            'https://t.me/tomir_uz',
+                          ),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF27A7E7),
+                            foregroundColor: Colors.white,
+                            elevation: 0,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          icon: const Icon(Icons.send_rounded, size: 18),
+                          label: const Text(
+                            'Telegram',
+                            style: TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _openExternalLink(String rawUrl) async {
+    final uri = Uri.tryParse(rawUrl);
+    if (uri == null) return;
+    try {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {}
   }
 
   Widget _buildHeroBanner() {
@@ -3004,33 +5712,41 @@ class _HomeScreenState extends State<HomeScreen> {
         borderRadius: BorderRadius.circular(22),
         child: Stack(
           children: [
-            PageView.builder(
-              controller: _bannerController,
-              itemCount: _bannerImages.length,
-              onPageChanged: (index) {
-                if (!mounted) return;
-                if (_bannerIndex == index) return;
-                setState(() => _bannerIndex = index);
-              },
-              itemBuilder: (context, index) {
-                final url = _bannerImages[index];
-                return SizedBox.expand(
-                  child: Image.network(
-                    url,
-                    fit: BoxFit.cover,
-                    alignment: Alignment.center,
-                    filterQuality: FilterQuality.low,
-                    gaplessPlayback: true,
-                    errorBuilder: (context, error, stack) => Center(
-                      child: Image.asset(
-                        'assets/icons/logo_v2.png',
-                        fit: BoxFit.contain,
+            if (_bannerImages.isEmpty)
+              Center(
+                child: Image.asset(
+                  'assets/icons/logo_v2.png',
+                  fit: BoxFit.contain,
+                ),
+              )
+            else
+              PageView.builder(
+                controller: _bannerController,
+                itemCount: _bannerImages.length,
+                onPageChanged: (index) {
+                  if (!mounted) return;
+                  if (_bannerIndex == index) return;
+                  setState(() => _bannerIndex = index);
+                },
+                itemBuilder: (context, index) {
+                  final url = _bannerImages[index];
+                  return SizedBox.expand(
+                    child: Image.network(
+                      url,
+                      fit: BoxFit.cover,
+                      alignment: Alignment.center,
+                      filterQuality: FilterQuality.low,
+                      gaplessPlayback: true,
+                      errorBuilder: (context, error, stack) => Center(
+                        child: Image.asset(
+                          'assets/icons/logo_v2.png',
+                          fit: BoxFit.contain,
+                        ),
                       ),
                     ),
-                  ),
-                );
-              },
-            ),
+                  );
+                },
+              ),
             if (_bannerImages.length > 1)
               Positioned(
                 left: 0,
@@ -3081,8 +5797,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 color: const Color(0xFFF5F2F0),
                 borderRadius: BorderRadius.circular(10),
               ),
-              child: const Text(
-                '\u0412\u0441\u0435',
+              child: Text(
+                _t('all'),
                 style: TextStyle(
                   color: Color(0xFF2C2C2C),
                   fontWeight: FontWeight.w600,
@@ -3148,6 +5864,390 @@ class _ProfileMenuRow extends StatelessWidget {
   }
 }
 
+class _AddressMapPicker extends StatefulWidget {
+  const _AddressMapPicker({
+    required this.addressController,
+  });
+
+  final TextEditingController addressController;
+
+  @override
+  State<_AddressMapPicker> createState() => _AddressMapPickerState();
+}
+
+class _AddressMapPickerState extends State<_AddressMapPicker> {
+  static const Point _initialPoint = Point(
+    latitude: 41.311081,
+    longitude: 69.240562,
+  );
+  static const String _yandexGeocoderApiKey = String.fromEnvironment(
+    'YANDEX_GEOCODER_API_KEY',
+    defaultValue: '4d187c1b-bdd7-41f4-8674-5baa6ccdd901',
+  );
+
+  YandexMapController? _controller;
+  Timer? _debounce;
+  bool _userLayerEnabled = false;
+  int _reverseGeocodeRequestId = 0;
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (kIsWeb) {
+      return Container(
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: const Color(0x338C0F16)),
+        ),
+        alignment: Alignment.center,
+        child: const Icon(
+          Icons.map_outlined,
+          color: Color(0x66000000),
+          size: 34,
+        ),
+      );
+    }
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(14),
+      child: Stack(
+        children: [
+          YandexMap(
+            onMapCreated: (controller) async {
+              _controller = controller;
+              await _controller!.moveCamera(
+                CameraUpdate.newCameraPosition(
+                  const CameraPosition(target: _initialPoint, zoom: 15),
+                ),
+              );
+              await _enableUserLayer();
+              _updateAddressFromPoint(_initialPoint);
+            },
+            onCameraPositionChanged: (cameraPosition, _, isFinished) {
+              if (!isFinished) return;
+              _updateAddressFromPoint(cameraPosition.target);
+            },
+            mapObjects: const [],
+          ),
+          Positioned(
+            right: 10,
+            bottom: 10,
+            child: Material(
+              color: Colors.white,
+              shape: const CircleBorder(),
+              elevation: 2,
+              child: InkWell(
+                customBorder: const CircleBorder(),
+                onTap: _centerOnUser,
+                child: const Padding(
+                  padding: EdgeInsets.all(10),
+                  child: Icon(
+                    Icons.my_location,
+                    size: 20,
+                    color: Color(0xFF8C0F16),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const IgnorePointer(
+            child: Center(
+              child: Icon(
+                Icons.place,
+                size: 36,
+                color: Color(0xFF8C0F16),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _updateAddressFromPoint(Point point) {
+    _debounce?.cancel();
+    final requestId = ++_reverseGeocodeRequestId;
+    _debounce = Timer(const Duration(milliseconds: 450), () async {
+      final resolvedAddress = await _reverseGeocode(point);
+      if (!mounted || requestId != _reverseGeocodeRequestId) return;
+
+      final text = (resolvedAddress ?? '').trim().isNotEmpty
+          ? resolvedAddress!.trim()
+          : _coordsText(point);
+      widget.addressController.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      );
+    });
+  }
+
+  String _coordsText(Point point) {
+    final lat = point.latitude.toStringAsFixed(6);
+    final lon = point.longitude.toStringAsFixed(6);
+    return '$lat, $lon';
+  }
+
+  Future<String?> _reverseGeocode(Point point) async {
+    final yandexHttpAddress = await _reverseGeocodeViaYandexHttp(point);
+    if ((yandexHttpAddress ?? '').trim().isNotEmpty) {
+      return yandexHttpAddress;
+    }
+
+    SearchSession? session;
+    try {
+      final (searchSession, resultFuture) = await YandexSearch.searchByPoint(
+        point: point,
+        zoom: 18,
+        searchOptions: const SearchOptions(
+          searchType: SearchType.geo,
+          resultPageSize: 10,
+        ),
+      );
+      session = searchSession;
+      final result = await resultFuture;
+      final best = _pickBestSearchItem(result.items ?? const []);
+      if (best == null) return null;
+
+      final compact = _compactAddressFromSearchItem(best);
+      if (compact != null) return compact;
+
+      final toponym = best.toponymMetadata?.address.formattedAddress;
+      if ((toponym ?? '').trim().isNotEmpty) return toponym;
+
+      final business = best.businessMetadata?.address.formattedAddress;
+      if ((business ?? '').trim().isNotEmpty) return business;
+
+      if (best.name.trim().isNotEmpty) return best.name;
+    } catch (_) {
+      // Fall through to HTTP fallback.
+    } finally {
+      if (session != null) {
+        try {
+          await session.close();
+        } catch (_) {}
+      }
+    }
+
+    try {
+      final lat = point.latitude.toStringAsFixed(6);
+      final lon = point.longitude.toStringAsFixed(6);
+      final uri = Uri.parse(
+        'https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=$lat&lon=$lon&zoom=18&addressdetails=1&accept-language=ru',
+      );
+      final response = await http.get(
+        uri,
+        headers: const {
+          'User-Agent': 'TomirMobile/1.0',
+          'Accept': 'application/json',
+        },
+      ).timeout(const Duration(seconds: 8));
+      if (response.statusCode < 200 || response.statusCode >= 300) return null;
+      final body = jsonDecode(response.body) as Map<String, dynamic>;
+      final compact = _compactAddressFromNominatim(body);
+      if (compact != null) return compact;
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String?> _reverseGeocodeViaYandexHttp(Point point) async {
+    if (_yandexGeocoderApiKey.trim().isEmpty) return null;
+    try {
+      final uri = Uri.https('geocode-maps.yandex.ru', '/1.x', {
+        'apikey': _yandexGeocoderApiKey.trim(),
+        'geocode': '${point.longitude},${point.latitude}',
+        'format': 'json',
+        'lang': 'ru_RU',
+        'results': '5',
+        'kind': 'house',
+      });
+      final response = await http.get(uri).timeout(const Duration(seconds: 8));
+      if (response.statusCode < 200 || response.statusCode >= 300) return null;
+      final body = jsonDecode(response.body) as Map<String, dynamic>;
+      final responseNode = body['response'];
+      if (responseNode is! Map<String, dynamic>) return null;
+      final collection = responseNode['GeoObjectCollection'];
+      if (collection is! Map<String, dynamic>) return null;
+      final members = collection['featureMember'];
+      if (members is! List || members.isEmpty) return null;
+
+      String? best;
+      var bestScore = -1;
+      for (final raw in members.whereType<Map>()) {
+        final geoObject = raw['GeoObject'];
+        if (geoObject is! Map<String, dynamic>) continue;
+        final meta = geoObject['metaDataProperty'];
+        if (meta is! Map<String, dynamic>) continue;
+        final geocoderMeta = meta['GeocoderMetaData'];
+        if (geocoderMeta is! Map<String, dynamic>) continue;
+        final address = geocoderMeta['Address'];
+        if (address is! Map<String, dynamic>) continue;
+        final components = address['Components'];
+        if (components is! List) continue;
+
+        String pick(String kind) {
+          for (final c in components.whereType<Map>()) {
+            final k = (c['kind'] ?? '').toString();
+            final name = (c['name'] ?? '').toString().trim();
+            if (k == kind && name.isNotEmpty) return name;
+          }
+          return '';
+        }
+
+        final locality = pick('locality');
+        final district = pick('district');
+        final area = pick('area');
+        final province = pick('province');
+        final street = pick('street');
+        final house = pick('house');
+        final streetLine = [street, house].where((e) => e.isNotEmpty).join(' ');
+        if (streetLine.isEmpty) continue;
+        final line2 = [locality, district, area, province]
+            .where((e) => e.isNotEmpty)
+            .toSet()
+            .join(', ');
+        final value = [streetLine, line2].where((e) => e.isNotEmpty).join(', ');
+        var score = 0;
+        if (street.isNotEmpty) score += 4;
+        if (house.isNotEmpty) score += 8;
+        if (locality.toLowerCase().contains('ташкент')) score += 2;
+        if (score > bestScore) {
+          bestScore = score;
+          best = value;
+        }
+      }
+      return best;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  SearchItem? _pickBestSearchItem(List<SearchItem> items) {
+    if (items.isEmpty) return null;
+    int scoreOf(SearchItem item) {
+      final components = item.toponymMetadata?.address.addressComponents;
+      if (components == null) return 0;
+      final hasHouse = (components[SearchComponentKind.house] ?? '').trim().isNotEmpty;
+      final hasStreet =
+          (components[SearchComponentKind.street] ?? '').trim().isNotEmpty;
+      final hasLocality =
+          (components[SearchComponentKind.locality] ?? '').trim().isNotEmpty;
+      var score = 0;
+      if (hasStreet) score += 4;
+      if (hasHouse) score += 6;
+      if (hasLocality) score += 1;
+      return score;
+    }
+
+    SearchItem best = items.first;
+    var bestScore = scoreOf(best);
+    for (final item in items.skip(1)) {
+      final score = scoreOf(item);
+      if (score > bestScore) {
+        best = item;
+        bestScore = score;
+      }
+    }
+    return best;
+  }
+
+  String? _compactAddressFromSearchItem(SearchItem item) {
+    final components = item.toponymMetadata?.address.addressComponents;
+    if (components == null || components.isEmpty) return null;
+    final street = (components[SearchComponentKind.street] ?? '').trim();
+    final house = (components[SearchComponentKind.house] ?? '').trim();
+    final locality = (components[SearchComponentKind.locality] ?? '').trim();
+    final district = (components[SearchComponentKind.district] ?? '').trim();
+    final area = (components[SearchComponentKind.area] ?? '').trim();
+    final province = (components[SearchComponentKind.province] ?? '').trim();
+    final region = (components[SearchComponentKind.region] ?? '').trim();
+
+    final line1 = [street, house].where((e) => e.isNotEmpty).join(' ');
+    final line2 = [
+      locality,
+      district,
+      area,
+      province,
+      region,
+    ].where((e) => e.isNotEmpty).toSet().join(', ');
+    if (line1.isEmpty) return null;
+    final compact = [line1, line2].where((e) => e.isNotEmpty).join(', ');
+    return compact.isEmpty ? null : compact;
+  }
+
+  String? _compactAddressFromNominatim(Map<String, dynamic> body) {
+    final addrRaw = body['address'];
+    if (addrRaw is! Map) return null;
+    final address = Map<String, dynamic>.from(addrRaw);
+    String pick(List<String> keys) {
+      for (final key in keys) {
+        final value = (address[key] ?? '').toString().trim();
+        if (value.isNotEmpty) return value;
+      }
+      return '';
+    }
+
+    final street = pick(['road', 'pedestrian', 'residential']);
+    final house = pick(['house_number']);
+    final locality = pick(['city', 'town', 'village', 'hamlet', 'suburb']);
+    final district = pick(['city_district', 'state_district', 'county']);
+    final area = pick(['district']);
+    final region = pick(['state', 'region']);
+
+    final line1 = [street, house].where((e) => e.isNotEmpty).join(' ');
+    final line2 = [locality, district, area, region]
+        .where((e) => e.isNotEmpty)
+        .toSet()
+        .join(', ');
+    if (line1.isEmpty) return null;
+    final compact = [line1, line2].where((e) => e.isNotEmpty).join(', ');
+    return compact.isEmpty ? null : compact;
+  }
+
+  Future<void> _enableUserLayer() async {
+    if (_controller == null || _userLayerEnabled) return;
+    final allowed = await _ensureLocationPermission();
+    if (!allowed) return;
+    _userLayerEnabled = true;
+    try {
+      await _controller!.toggleUserLayer(
+        visible: true,
+        headingEnabled: true,
+        autoZoomEnabled: false,
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _centerOnUser() async {
+    if (_controller == null) return;
+    await _enableUserLayer();
+    try {
+      final position = await _controller!.getUserCameraPosition();
+      if (position == null) return;
+      await _controller!.moveCamera(
+        CameraUpdate.newCameraPosition(
+          CameraPosition(target: position.target, zoom: 16),
+        ),
+      );
+    } catch (_) {}
+  }
+
+  Future<bool> _ensureLocationPermission() async {
+    if (kIsWeb) return false;
+    final status = await Permission.locationWhenInUse.status;
+    if (status.isGranted) return true;
+    final result = await Permission.locationWhenInUse.request();
+    return result.isGranted;
+  }
+}
+
 class _ProfileSectionTitle extends StatelessWidget {
   const _ProfileSectionTitle({required this.title});
 
@@ -3166,56 +6266,428 @@ class _ProfileSectionTitle extends StatelessWidget {
   }
 }
 
-class _OrderTile extends StatelessWidget {
-  const _OrderTile({
-    required this.number,
-    required this.status,
-    required this.total,
+class _AboutCompanyLine extends StatelessWidget {
+  const _AboutCompanyLine({
+    required this.label,
+    required this.value,
   });
 
-  final String number;
-  final String status;
-  final String total;
+  final String label;
+  final String value;
 
   @override
   Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            label,
+            style: const TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: Color(0xFF8C0F16),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              value,
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: Color(0xCC8C0F16),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SimplePickerSheet extends StatelessWidget {
+  const _SimplePickerSheet({
+    required this.title,
+    required this.options,
+    this.emptyLabel,
+    this.addLabel,
+    this.onAddTap,
+  });
+
+  final String title;
+  final List<String> options;
+  final String? emptyLabel;
+  final String? addLabel;
+  final VoidCallback? onAddTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+        child: Container(
+          decoration: BoxDecoration(
+            color: const Color(0xFFF7F3F1),
+            borderRadius: BorderRadius.circular(18),
+          ),
+          padding: const EdgeInsets.fromLTRB(14, 10, 14, 14),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Center(
+                child: Container(
+                  width: 42,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: const Color(0x338C0F16),
+                    borderRadius: BorderRadius.circular(99),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                title,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Color(0xFF8C0F16),
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 10),
+              if (options.isEmpty)
+                Text(
+                  emptyLabel ?? 'Пусто',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: Color(0x998C0F16),
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                )
+              else
+                ...options.map(
+                  (o) => Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: SizedBox(
+                      height: 42,
+                      child: Material(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(10),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(10),
+                          onTap: () => Navigator.of(context).pop(o),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                            child: Align(
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                o,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Color(0xFF8C0F16),
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              if (addLabel != null && onAddTap != null)
+                SizedBox(
+                  height: 42,
+                  child: Material(
+                    color: const Color(0xFF6FB833),
+                    borderRadius: BorderRadius.circular(10),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: onAddTap,
+                      child: Center(
+                        child: Text(
+                          addLabel!,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _OrderTile extends StatelessWidget {
+  const _OrderTile({
+    required this.number,
+    required this.statusLabel,
+    required this.statusRaw,
+    required this.date,
+    required this.total,
+    this.onTap,
+  });
+
+  final String number;
+  final String statusLabel;
+  final String statusRaw;
+  final String date;
+  final String total;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: const Color(0xFFF7F3F1),
+      borderRadius: BorderRadius.circular(16),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(16),
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      number,
+                      style: const TextStyle(
+                        color: Color(0xFF8C0F16),
+                        fontWeight: FontWeight.w800,
+                        fontSize: 16,
+                      ),
+                    ),
+                  ),
+                  _OrderStatusChip(statusRaw: statusRaw, label: statusLabel),
+                ],
+              ),
+              const SizedBox(height: 7),
+              Text(
+                date,
+                style: const TextStyle(
+                  color: Color(0xB38C0F16),
+                  fontWeight: FontWeight.w600,
+                  fontSize: 12,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      total,
+                      style: const TextStyle(
+                        color: Color(0xFF8C0F16),
+                        fontWeight: FontWeight.w800,
+                        fontSize: 16,
+                      ),
+                    ),
+                  ),
+                  if (onTap != null)
+                    const Icon(
+                      Icons.chevron_right_rounded,
+                      color: Color(0xFF8C0F16),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _OrderStatusChip extends StatelessWidget {
+  const _OrderStatusChip({
+    required this.statusRaw,
+    required this.label,
+  });
+
+  final String statusRaw;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final normalized = statusRaw.toLowerCase();
+    final isCanceled = normalized == 'canceled' || normalized == 'cancelled';
+    final bg = isCanceled ? const Color(0xFFD84343) : const Color(0xFF6FB833);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Text(
+        label,
+        style: const TextStyle(
+          fontSize: 11,
+          fontWeight: FontWeight.w800,
+          color: Colors.white,
+        ),
+      ),
+    );
+  }
+}
+
+class _OrderProgressCard extends StatelessWidget {
+  const _OrderProgressCard({
+    required this.statusRaw,
+    required this.acceptedLabel,
+    required this.deliveringLabel,
+    required this.deliveredLabel,
+    required this.canceledLabel,
+  });
+
+  final String statusRaw;
+  final String acceptedLabel;
+  final String deliveringLabel;
+  final String deliveredLabel;
+  final String canceledLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    final status = statusRaw.toLowerCase();
+    final canceled = status == 'canceled' || status == 'cancelled';
+    final accepted =
+        status == 'paid' ||
+        status == 'accepted' ||
+        status == 'in_delivery' ||
+        status == 'completed';
+    final delivering = status == 'in_delivery' || status == 'completed';
+    final delivered = status == 'completed';
+
+    if (canceled) {
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Row(
+          children: [
+            const Icon(Icons.cancel_outlined, color: Color(0xFFD84343)),
+            const SizedBox(width: 8),
+            Text(
+              canceledLabel,
+              style: const TextStyle(
+                color: Color(0xFFD84343),
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
       decoration: BoxDecoration(
-        color: const Color(0xFFF7F3F1),
-        borderRadius: BorderRadius.circular(12),
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
       ),
+      child: Column(
+        children: [
+          _OrderProcessRow(label: acceptedLabel, active: accepted),
+          _OrderProcessRow(label: deliveringLabel, active: delivering),
+          _OrderProcessRow(label: deliveredLabel, active: delivered, isLast: true),
+        ],
+      ),
+    );
+  }
+}
+
+class _OrderProcessRow extends StatelessWidget {
+  const _OrderProcessRow({
+    required this.label,
+    required this.active,
+    this.isLast = false,
+  });
+
+  final String label;
+  final bool active;
+  final bool isLast;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.only(bottom: isLast ? 0 : 8),
       child: Row(
         children: [
-          const Icon(Icons.shopping_bag_outlined, color: Color(0xFF8C0F16)),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  number,
-                  style: const TextStyle(
-                    color: Color(0xFF8C0F16),
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                Text(
-                  status,
-                  style: const TextStyle(
-                    color: Color(0xFF8C0F16),
-                    fontSize: 13,
-                  ),
-                ),
-              ],
+          Container(
+            width: 10,
+            height: 10,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: active ? const Color(0xFF6FB833) : const Color(0x338C0F16),
             ),
           ),
-          Text(
-            total,
-            style: const TextStyle(
-              color: Color(0xFF8C0F16),
-              fontWeight: FontWeight.w700,
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(
+                color: const Color(0xFF8C0F16),
+                fontWeight: active ? FontWeight.w800 : FontWeight.w600,
+                fontSize: 13,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _OrderDetailsRow extends StatelessWidget {
+  const _OrderDetailsRow({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 96,
+            child: Text(
+              '$label:',
+              style: const TextStyle(
+                color: Color(0xAA8C0F16),
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          Expanded(
+            child: Text(
+              value,
+              style: const TextStyle(
+                color: Color(0xFF8C0F16),
+                fontWeight: FontWeight.w700,
+              ),
             ),
           ),
         ],
@@ -3444,6 +6916,7 @@ class _ProductCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final scale = width / 78;
     final imageHeight = 78 * scale;
+    final hasSubtitle = subtitle.trim().isNotEmpty;
     final titleSize = 7 * scale;
     final subtitleSize = 5 * scale;
     final priceSize = 7 * scale;
@@ -3496,17 +6969,19 @@ class _ProductCard extends StatelessWidget {
                     fontSize: titleSize,
                   ),
                 ),
-                SizedBox(height: 2.8 * scale),
-                Text(
-                  subtitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: Colors.white70,
-                    fontSize: subtitleSize,
+                SizedBox(height: hasSubtitle ? (2.8 * scale) : (1.4 * scale)),
+                if (hasSubtitle) ...[
+                  Text(
+                    subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: Colors.white70,
+                      fontSize: subtitleSize,
+                    ),
                   ),
-                ),
-                SizedBox(height: 2.8 * scale),
+                  SizedBox(height: 2.8 * scale),
+                ],
                 Text(
                   price,
                   style: TextStyle(
@@ -3597,10 +7072,16 @@ class _BottomNavBar extends StatelessWidget {
   const _BottomNavBar({
     required this.selectedIndex,
     required this.onSelect,
+    required this.homeLabel,
+    required this.categoriesLabel,
+    required this.profileLabel,
   });
 
   final int selectedIndex;
   final ValueChanged<int> onSelect;
+  final String homeLabel;
+  final String categoriesLabel;
+  final String profileLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -3662,7 +7143,7 @@ class _BottomNavBar extends StatelessWidget {
                             width: itemWidth,
                             scale: scale,
                             assetPath: 'assets/icons/home.svg',
-                            label: '\u0413\u043b\u0430\u0432\u043d\u0430\u044f',
+                            label: homeLabel,
                             isSelected: selectedIndex == 0,
                             onTap: () => onSelect(0),
                           ),
@@ -3670,7 +7151,7 @@ class _BottomNavBar extends StatelessWidget {
                             width: itemWidth,
                             scale: scale,
                             assetPath: 'assets/icons/categories.svg',
-                            label: '\u041a\u0430\u0442\u0435\u0433\u043e\u0440\u0438\u0438',
+                            label: categoriesLabel,
                             isSelected: selectedIndex == 1,
                             onTap: () => onSelect(1),
                           ),
@@ -3678,7 +7159,7 @@ class _BottomNavBar extends StatelessWidget {
                             width: itemWidth,
                             scale: scale,
                             assetPath: 'assets/icons/profile.svg',
-                            label: '\u041f\u0440\u043e\u0444\u0438\u043b\u044c',
+                            label: profileLabel,
                             isSelected: selectedIndex == 2,
                             iconSize: 22,
                             onTap: () => onSelect(2),
@@ -3763,10 +7244,12 @@ class _NavItem extends StatelessWidget {
 
 class _TopBar extends StatelessWidget {
   const _TopBar({
+    required this.onLogoTap,
     required this.onCartTap,
     required this.hasCartItems,
   });
 
+  final VoidCallback onLogoTap;
   final VoidCallback onCartTap;
   final bool hasCartItems;
 
@@ -3777,12 +7260,16 @@ class _TopBar extends StatelessWidget {
         SizedBox(
           width: 46,
           height: 46,
-          child: Center(
-            child: Image.asset(
-              'assets/icons/logo_v2.png',
-              width: 28,
-              height: 28,
-              fit: BoxFit.contain,
+          child: InkWell(
+            onTap: onLogoTap,
+            borderRadius: BorderRadius.circular(23),
+            child: Center(
+              child: Image.asset(
+                'assets/icons/logo_v2.png',
+                width: 28,
+                height: 28,
+                fit: BoxFit.contain,
+              ),
             ),
           ),
         ),
@@ -3814,11 +7301,13 @@ class _TopBar extends StatelessWidget {
 class _TopBarWithTitle extends StatelessWidget {
   const _TopBarWithTitle({
     required this.title,
+    required this.onLogoTap,
     required this.onCartTap,
     required this.hasCartItems,
   });
 
   final String title;
+  final VoidCallback onLogoTap;
   final VoidCallback onCartTap;
   final bool hasCartItems;
 
@@ -3829,12 +7318,16 @@ class _TopBarWithTitle extends StatelessWidget {
         SizedBox(
           width: 46,
           height: 46,
-          child: Center(
-            child: Image.asset(
-              'assets/icons/logo_v2.png',
-              width: 28,
-              height: 28,
-              fit: BoxFit.contain,
+          child: InkWell(
+            onTap: onLogoTap,
+            borderRadius: BorderRadius.circular(23),
+            child: Center(
+              child: Image.asset(
+                'assets/icons/logo_v2.png',
+                width: 28,
+                height: 28,
+                fit: BoxFit.contain,
+              ),
             ),
           ),
         ),
@@ -4034,7 +7527,15 @@ class _CartTotalRow extends StatelessWidget {
 }
 
 class _SearchField extends StatelessWidget {
-  const _SearchField();
+  const _SearchField({
+    required this.hint,
+    this.controller,
+    this.onChanged,
+  });
+
+  final String hint;
+  final TextEditingController? controller;
+  final ValueChanged<String>? onChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -4046,15 +7547,28 @@ class _SearchField extends StatelessWidget {
       ),
       padding: const EdgeInsets.symmetric(horizontal: 14),
       child: Row(
-        children: const [
-          Icon(Icons.search, color: Colors.black87, size: 20),
-          SizedBox(width: 10),
-          Text(
-            '\u041f\u043e\u0438\u0441\u043a',
-            style: TextStyle(
-              color: Colors.black87,
-              fontSize: 14,
-              fontWeight: FontWeight.w500,
+        children: [
+          const Icon(Icons.search, color: Colors.black87, size: 20),
+          const SizedBox(width: 10),
+          Expanded(
+            child: TextField(
+              controller: controller,
+              onChanged: onChanged,
+              style: const TextStyle(
+                color: Colors.black87,
+                fontSize: 14,
+                fontWeight: FontWeight.w500,
+              ),
+              decoration: InputDecoration(
+                isDense: true,
+                border: InputBorder.none,
+                hintText: hint,
+                hintStyle: const TextStyle(
+                  color: Colors.black54,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
             ),
           ),
         ],

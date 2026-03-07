@@ -45,5 +45,7 @@
 	<true/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>YandexMapsApiKey</key>
+	<string>58aec799-d61d-4312-84b3-152a8ed8d2ea</string>
 </dict>
 </plist>
