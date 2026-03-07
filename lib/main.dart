@@ -3266,20 +3266,34 @@ class _HomeScreenState extends State<HomeScreen> {
     required String addressLine,
     required String comment,
     required bool isDefault,
+    double? lat,
+    double? lng,
   }) async {
     try {
-      final response = await http
+      Future<http.Response> sendRequest({required bool withCoords}) {
+        final body = <String, dynamic>{
+          'label': label,
+          'addressLine': addressLine,
+          'comment': comment,
+          'isDefault': isDefault,
+          if (withCoords && lat != null) 'lat': lat,
+          if (withCoords && lng != null) 'lng': lng,
+          if (withCoords && lat != null) 'latitude': lat,
+          if (withCoords && lng != null) 'longitude': lng,
+        };
+        return http
           .post(
             _apiUri('/api/public/customers/$customerId/addresses'),
             headers: _apiHeaders(),
-            body: jsonEncode({
-              'label': label,
-              'addressLine': addressLine,
-              'comment': comment,
-              'isDefault': isDefault,
-            }),
+            body: jsonEncode(body),
           )
           .timeout(const Duration(seconds: 12));
+      }
+
+      var response = await sendRequest(withCoords: true);
+      if (response.statusCode == 400 && (lat != null || lng != null)) {
+        response = await sendRequest(withCoords: false);
+      }
       if (response.statusCode < 200 || response.statusCode >= 300) return null;
       final body = jsonDecode(response.body) as Map<String, dynamic>;
       final id = body['id'];
@@ -5303,6 +5317,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final titleController = TextEditingController();
     final addressController = TextEditingController();
     final commentController = TextEditingController();
+    Point? pickedPoint;
     final newAddress = await showDialog<String>(
       context: context,
       barrierDismissible: true,
@@ -5336,6 +5351,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       width: double.infinity,
                       child: _AddressMapPicker(
                         addressController: addressController,
+                        onPointChanged: (point) => pickedPoint = point,
                       ),
                     ),
                     const SizedBox(height: 12),
@@ -5424,6 +5440,8 @@ class _HomeScreenState extends State<HomeScreen> {
         addressLine: addressLine,
         comment: comment,
         isDefault: _userAddresses.isEmpty,
+        lat: pickedPoint?.latitude,
+        lng: pickedPoint?.longitude,
       );
     }
 
@@ -5867,9 +5885,11 @@ class _ProfileMenuRow extends StatelessWidget {
 class _AddressMapPicker extends StatefulWidget {
   const _AddressMapPicker({
     required this.addressController,
+    this.onPointChanged,
   });
 
   final TextEditingController addressController;
+  final ValueChanged<Point>? onPointChanged;
 
   @override
   State<_AddressMapPicker> createState() => _AddressMapPickerState();
@@ -5971,6 +5991,7 @@ class _AddressMapPickerState extends State<_AddressMapPicker> {
   }
 
   void _updateAddressFromPoint(Point point) {
+    widget.onPointChanged?.call(point);
     _debounce?.cancel();
     final requestId = ++_reverseGeocodeRequestId;
     _debounce = Timer(const Duration(milliseconds: 450), () async {
