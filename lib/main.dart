@@ -121,6 +121,40 @@ class TomirApp extends StatelessWidget {
           bodyColor: Colors.white,
           displayColor: Colors.white,
         ),
+        dialogTheme: DialogThemeData(
+          backgroundColor: const Color(0xFFF7F3F1),
+          titleTextStyle: const TextStyle(
+            color: Color(0xFF8C0F16),
+            fontSize: 18,
+            fontWeight: FontWeight.w700,
+          ),
+          contentTextStyle: const TextStyle(
+            color: Color(0xFF8C0F16),
+            fontSize: 14,
+            fontWeight: FontWeight.w500,
+          ),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+        ),
+        textButtonTheme: TextButtonThemeData(
+          style: TextButton.styleFrom(
+            foregroundColor: const Color(0xFF8C0F16),
+          ),
+        ),
+        inputDecorationTheme: const InputDecorationTheme(
+          labelStyle: TextStyle(
+            color: Color(0xFF8C0F16),
+            fontWeight: FontWeight.w600,
+          ),
+          floatingLabelStyle: TextStyle(
+            color: Color(0xFF8C0F16),
+            fontWeight: FontWeight.w700,
+          ),
+          hintStyle: TextStyle(
+            color: Color(0x998C0F16),
+          ),
+        ),
       ),
       home: const HomeScreen(),
     );
@@ -217,6 +251,7 @@ class _HomeScreenState extends State<HomeScreen> {
   final List<Map<String, String>> _orderHistory = [];
   int _bonusPoints = 0;
   final List<Map<String, dynamic>> _bonusHistory = [];
+  Timer? _ordersRefreshTimer;
   String _companyName = '';
   String _companyAddress = '';
   String _companyPhone = '';
@@ -362,6 +397,17 @@ class _HomeScreenState extends State<HomeScreen> {
     copy['title'] = _localText(item, 'title');
     copy['subtitle'] = _localText(item, 'subtitle');
     return copy;
+  }
+
+  String _productCategoryTitle(Map<String, String> product) {
+    final fromProduct = _isUz
+        ? (product['category_title_uz'] ?? '')
+        : (product['category_title_ru'] ?? '');
+    if (fromProduct.trim().isNotEmpty) return fromProduct.trim();
+    if ((_selectedCategoryTitle ?? '').trim().isNotEmpty) {
+      return _selectedCategoryTitle!.trim();
+    }
+    return _t('categories');
   }
 
   void _safeSetState(VoidCallback fn) {
@@ -717,6 +763,14 @@ class _HomeScreenState extends State<HomeScreen> {
           )
           .where((row) => (row['title_ru'] ?? '').isNotEmpty)
           .toList(growable: false);
+      final categoryTitleRuById = <String, String>{
+        for (final c in nextCategories)
+          (c['id'] ?? ''): (c['title_ru'] ?? '').toString(),
+      };
+      final categoryTitleUzById = <String, String>{
+        for (final c in nextCategories)
+          (c['id'] ?? ''): (c['title_uz'] ?? '').toString(),
+      };
 
       final nextProducts = products
           .map((row) => row as Map<String, dynamic>)
@@ -734,9 +788,18 @@ class _HomeScreenState extends State<HomeScreen> {
             final priceValue = rawPrice is num
                 ? rawPrice
                 : num.tryParse(rawPrice?.toString() ?? '0') ?? 0;
+            final categoryId = (row['category_id'] ?? '').toString();
             return <String, String>{
               'id': (row['id'] ?? '').toString(),
-              'category_id': (row['category_id'] ?? '').toString(),
+              'category_id': categoryId,
+              'category_title_ru':
+                  (row['category_name_ru'] ?? '').toString().trim().isNotEmpty
+                  ? (row['category_name_ru'] ?? '').toString()
+                  : (categoryTitleRuById[categoryId] ?? ''),
+              'category_title_uz':
+                  (row['category_name_uz'] ?? '').toString().trim().isNotEmpty
+                  ? (row['category_name_uz'] ?? '').toString()
+                  : (categoryTitleUzById[categoryId] ?? ''),
               'title_ru': (row['title_ru'] ?? '').toString(),
               'title_uz': (row['title_uz'] ?? '').toString(),
               'title': (row['title_ru'] ?? '').toString(),
@@ -836,6 +899,27 @@ class _HomeScreenState extends State<HomeScreen> {
     _persistProfileData();
   }
 
+  Future<void> _refreshProfilePageData() async {
+    if (!_isAuthorized || _customerId == null) return;
+    switch (_profilePage) {
+      case _ProfilePage.addresses:
+        await _loadAddressesFromApi(_customerId!);
+        break;
+      case _ProfilePage.orders:
+      case _ProfilePage.orderDetails:
+        await _loadOrdersFromApi(_customerId!);
+        break;
+      case _ProfilePage.bonuses:
+        await _loadBonusFromApi(_customerId!);
+        break;
+      case _ProfilePage.settings:
+      case _ProfilePage.main:
+        await _loadProfileFromApi(_customerId!);
+        break;
+    }
+    await _persistProfileData();
+  }
+
   Future<void> _loadProfileFromApi(int customerId) async {
     try {
       final response = await http
@@ -907,7 +991,9 @@ class _HomeScreenState extends State<HomeScreen> {
           .timeout(const Duration(seconds: 12));
       if (response.statusCode < 200 || response.statusCode >= 300) return;
       final body = jsonDecode(response.body) as Map<String, dynamic>;
-      final items = (body['items'] as List<dynamic>? ?? const []);
+      final items = (body['items'] as List<dynamic>? ??
+              body['data'] as List<dynamic>? ??
+              const []);
       final nextAddressMap = <String, int>{};
       final next = items
           .whereType<Map>()
@@ -915,9 +1001,14 @@ class _HomeScreenState extends State<HomeScreen> {
           .map((row) {
             final idRaw = row['id'];
             final id = idRaw is int ? idRaw : int.tryParse(idRaw?.toString() ?? '');
-            final label = (row['label'] ?? '').toString().trim();
-            final line = (row['addressLine'] ?? '').toString().trim();
-            final comment = (row['comment'] ?? '').toString().trim();
+            final label = (row['label'] ?? row['name'] ?? '').toString().trim();
+            final line = (row['addressLine'] ??
+                    row['address_line'] ??
+                    row['address'] ??
+                    '')
+                .toString()
+                .trim();
+            final comment = (row['comment'] ?? row['note'] ?? '').toString().trim();
             if (label.isEmpty && line.isEmpty) return '';
             final formatted =
                 comment.isEmpty ? '$label: $line' : '$label: $line ($comment)';
@@ -955,7 +1046,10 @@ class _HomeScreenState extends State<HomeScreen> {
       final nextHistory = <Map<String, String>>[];
       for (final raw in items.whereType<Map>()) {
         final row = Map<String, dynamic>.from(raw);
-        final status = (row['status'] ?? '').toString();
+        final canceledAt = (row['canceled_at'] ?? '').toString().trim();
+        final status = canceledAt.isNotEmpty
+            ? 'canceled'
+            : (row['status'] ?? '').toString();
         final createdAt = (row['created_at'] ?? '').toString();
         final dt = DateTime.tryParse(createdAt)?.toLocal();
         final listItems = (row['items'] as List<dynamic>? ?? const []);
@@ -984,8 +1078,43 @@ class _HomeScreenState extends State<HomeScreen> {
         _orderHistory
           ..clear()
           ..addAll(nextHistory);
+        if (_openedOrder != null) {
+          final all = [...nextActive, ...nextHistory];
+          final currentNumber = _openedOrder!['number'] ?? '';
+          final latest = all.firstWhere(
+            (o) => (o['number'] ?? '') == currentNumber,
+            orElse: () => _openedOrder!,
+          );
+          _openedOrder = Map<String, String>.from(latest);
+        }
       });
     } catch (_) {}
+  }
+
+  void _syncOrdersAutoRefresh() {
+    final shouldRun =
+        _isAuthorized &&
+        _customerId != null &&
+        _selectedIndex == 2 &&
+        (_profilePage == _ProfilePage.orders ||
+            _profilePage == _ProfilePage.orderDetails);
+    if (!shouldRun) {
+      _ordersRefreshTimer?.cancel();
+      _ordersRefreshTimer = null;
+      return;
+    }
+    _ordersRefreshTimer ??= Timer.periodic(const Duration(seconds: 10), (_) {
+      if (!mounted || _customerId == null) return;
+      unawaited(_loadOrdersFromApi(_customerId!));
+    });
+    unawaited(_loadOrdersFromApi(_customerId!));
+  }
+
+  void _setProfilePage(_ProfilePage page) {
+    setState(() {
+      _profilePage = page;
+    });
+    _syncOrdersAutoRefresh();
   }
 
   bool _isActiveOrderStatus(String raw) {
@@ -1113,6 +1242,7 @@ class _HomeScreenState extends State<HomeScreen> {
           setState(() {
             _profilePage = _ProfilePage.main;
           });
+          _syncOrdersAutoRefresh();
           return;
         }
 
@@ -1127,6 +1257,7 @@ class _HomeScreenState extends State<HomeScreen> {
           setState(() {
             _selectedIndex = 0;
           });
+          _syncOrdersAutoRefresh();
         }
       },
       child: Scaffold(
@@ -1289,6 +1420,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _showCart = false;
       _showCheckout = false;
     });
+    _syncOrdersAutoRefresh();
   }
 
   Widget _buildHomeContent(double contentWidth) {
@@ -1328,105 +1460,109 @@ class _HomeScreenState extends State<HomeScreen> {
         const SizedBox(height: 22),
         Expanded(
           child: RepaintBoundary(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(0, 0, 0, 140),
-              child: Center(
-                child: SizedBox(
-                  width: contentWidth,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        _buildSectionHeader(
-                          _t('categories'),
-                          onTap: () {
-                            setState(() => _selectedCategoryTitle = null);
-                            _onTabSelected(1);
-                          },
-                        ),
-                        const SizedBox(height: 14),
-                        SizedBox(
-                          height: categoryItemHeight,
-                          child: ListView.separated(
-                            scrollDirection: Axis.horizontal,
-                            itemCount: categories.length,
-                            padding: const EdgeInsets.only(right: 24),
-                            separatorBuilder: (_, _) =>
-                                const SizedBox(width: gap),
-                            itemBuilder: (context, index) {
-                              final item = categories[index];
-                              return SizedBox(
-                                width: categoryItemWidth,
-                                height: categoryItemHeight,
-                                child: _CategoryCard(
+            child: RefreshIndicator(
+              onRefresh: _loadBootstrapGate,
+              child: SingleChildScrollView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                padding: const EdgeInsets.fromLTRB(0, 0, 0, 140),
+                child: Center(
+                  child: SizedBox(
+                    width: contentWidth,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _buildSectionHeader(
+                            _t('categories'),
+                            onTap: () {
+                              setState(() => _selectedCategoryTitle = null);
+                              _onTabSelected(1);
+                            },
+                          ),
+                          const SizedBox(height: 14),
+                          SizedBox(
+                            height: categoryItemHeight,
+                            child: ListView.separated(
+                              scrollDirection: Axis.horizontal,
+                              itemCount: categories.length,
+                              padding: const EdgeInsets.only(right: 24),
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(width: gap),
+                              itemBuilder: (context, index) {
+                                final item = categories[index];
+                                return SizedBox(
                                   width: categoryItemWidth,
+                                  height: categoryItemHeight,
+                                  child: _CategoryCard(
+                                    width: categoryItemWidth,
+                                    title: item['title']!,
+                                    imageUrl: item['image']!,
+                                    onTap: () => _openCategory(item['title']!),
+                                    cardHeightScale: 1.02,
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                          const SizedBox(height: 28),
+                          _buildSectionHeader(_t('top_products')),
+                          const SizedBox(height: 14),
+                          SizedBox(
+                            height: productListHeight,
+                            child: ListView.separated(
+                              scrollDirection: Axis.horizontal,
+                              itemCount: topProducts.length,
+                              padding: const EdgeInsets.only(right: 24),
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(width: gap),
+                              itemBuilder: (context, index) {
+                                final item = topProducts[index];
+                                return _ProductCard(
+                                  width: productItemWidth,
                                   title: item['title']!,
+                                  subtitle: item['subtitle']!,
+                                  price: item['price']!,
                                   imageUrl: item['image']!,
-                                  onTap: () => _openCategory(item['title']!),
-                                  cardHeightScale: 1.02,
-                                ),
-                              );
-                            },
+                                  onTap: () => _openProduct(item),
+                                  qty: _getCartQty(item['title']!),
+                                  onAddTap: () => _addToCart(item),
+                                  onIncreaseTap: () => _increaseProductQty(item),
+                                  onDecreaseTap: () => _decreaseProductQty(item),
+                                );
+                              },
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 28),
-                        _buildSectionHeader(_t('top_products')),
-                        const SizedBox(height: 14),
-                        SizedBox(
-                          height: productListHeight,
-                          child: ListView.separated(
-                            scrollDirection: Axis.horizontal,
-                            itemCount: topProducts.length,
-                            padding: const EdgeInsets.only(right: 24),
-                            separatorBuilder: (_, _) =>
-                                const SizedBox(width: gap),
-                            itemBuilder: (context, index) {
-                              final item = topProducts[index];
-                              return _ProductCard(
-                                width: productItemWidth,
-                                title: item['title']!,
-                                subtitle: item['subtitle']!,
-                                price: item['price']!,
-                                imageUrl: item['image']!,
-                                onTap: () => _openProduct(item),
-                                qty: _getCartQty(item['title']!),
-                                onAddTap: () => _addToCart(item),
-                                onIncreaseTap: () => _increaseProductQty(item),
-                                onDecreaseTap: () => _decreaseProductQty(item),
-                              );
-                            },
+                          const SizedBox(height: 28),
+                          _buildSectionHeader(_t('deals')),
+                          const SizedBox(height: 14),
+                          SizedBox(
+                            height: productListHeight,
+                            child: ListView.separated(
+                              scrollDirection: Axis.horizontal,
+                              itemCount: deals.length,
+                              padding: const EdgeInsets.only(right: 24),
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(width: gap),
+                              itemBuilder: (context, index) {
+                                final item = deals[index];
+                                return _ProductCard(
+                                  width: productItemWidth,
+                                  title: item['title']!,
+                                  subtitle: item['subtitle']!,
+                                  price: item['price']!,
+                                  imageUrl: item['image']!,
+                                  onTap: () => _openProduct(item),
+                                  qty: _getCartQty(item['title']!),
+                                  onAddTap: () => _addToCart(item),
+                                  onIncreaseTap: () => _increaseProductQty(item),
+                                  onDecreaseTap: () => _decreaseProductQty(item),
+                                );
+                              },
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 28),
-                        _buildSectionHeader(_t('deals')),
-                        const SizedBox(height: 14),
-                        SizedBox(
-                          height: productListHeight,
-                          child: ListView.separated(
-                            scrollDirection: Axis.horizontal,
-                            itemCount: deals.length,
-                            padding: const EdgeInsets.only(right: 24),
-                            separatorBuilder: (_, _) =>
-                                const SizedBox(width: gap),
-                            itemBuilder: (context, index) {
-                              final item = deals[index];
-                              return _ProductCard(
-                                width: productItemWidth,
-                                title: item['title']!,
-                                subtitle: item['subtitle']!,
-                                price: item['price']!,
-                                imageUrl: item['image']!,
-                                onTap: () => _openProduct(item),
-                                qty: _getCartQty(item['title']!),
-                                onAddTap: () => _addToCart(item),
-                                onIncreaseTap: () => _increaseProductQty(item),
-                                onDecreaseTap: () => _decreaseProductQty(item),
-                              );
-                            },
-                          ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -1497,41 +1633,56 @@ class _HomeScreenState extends State<HomeScreen> {
                     ? const Center(
                         child: CircularProgressIndicator(color: Colors.white),
                       )
-                    : items.isEmpty
-                        ? Center(
-                            child: Text(
-                              _t('no_results'),
-                              style: const TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          )
-                        : GridView.builder(
-                        padding: const EdgeInsets.only(bottom: 140),
-                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: crossAxisCount,
-                          crossAxisSpacing: gap,
-                          mainAxisSpacing: 16,
-                          childAspectRatio: itemWidth / (itemWidth * 1.77),
-                        ),
-                        itemCount: items.length,
-                        itemBuilder: (context, index) {
-                          final item = items[index];
-                          return _ProductCard(
-                            width: itemWidth,
-                            title: item['title']!,
-                            subtitle: item['subtitle']!,
-                            price: item['price']!,
-                            imageUrl: item['image']!,
-                            onTap: () => _openProduct(item),
-                            qty: _getCartQty(item['title']!),
-                            onAddTap: () => _addToCart(item),
-                            onIncreaseTap: () => _increaseProductQty(item),
-                            onDecreaseTap: () => _decreaseProductQty(item),
-                          );
+                    : RefreshIndicator(
+                        onRefresh: () async {
+                          if (_selectedCategoryTitle == null) return;
+                          await _loadCategoryProducts(_selectedCategoryTitle!);
                         },
-                        ),
+                        child: items.isEmpty
+                            ? ListView(
+                                physics: const AlwaysScrollableScrollPhysics(),
+                                padding: const EdgeInsets.only(bottom: 140),
+                                children: [
+                                  const SizedBox(height: 80),
+                                  Center(
+                                    child: Text(
+                                      _t('no_results'),
+                                      style: const TextStyle(
+                                        fontSize: 15,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              )
+                            : GridView.builder(
+                                physics: const AlwaysScrollableScrollPhysics(),
+                                padding: const EdgeInsets.only(bottom: 140),
+                                gridDelegate:
+                                    SliverGridDelegateWithFixedCrossAxisCount(
+                                  crossAxisCount: crossAxisCount,
+                                  crossAxisSpacing: gap,
+                                  mainAxisSpacing: 16,
+                                  childAspectRatio: itemWidth / (itemWidth * 1.77),
+                                ),
+                                itemCount: items.length,
+                                itemBuilder: (context, index) {
+                                  final item = items[index];
+                                  return _ProductCard(
+                                    width: itemWidth,
+                                    title: item['title']!,
+                                    subtitle: item['subtitle']!,
+                                    price: item['price']!,
+                                    imageUrl: item['image']!,
+                                    onTap: () => _openProduct(item),
+                                    qty: _getCartQty(item['title']!),
+                                    onAddTap: () => _addToCart(item),
+                                    onIncreaseTap: () => _increaseProductQty(item),
+                                    onDecreaseTap: () => _decreaseProductQty(item),
+                                  );
+                                },
+                              ),
+                      ),
               ),
             ),
           ),
@@ -1593,34 +1744,45 @@ class _HomeScreenState extends State<HomeScreen> {
               width: contentWidth,
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: categories.isEmpty
-                    ? Center(
-                        child: Text(
-                          _t('no_results'),
-                          style: const TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w600,
+                child: RefreshIndicator(
+                  onRefresh: _loadBootstrapGate,
+                  child: categories.isEmpty
+                      ? ListView(
+                          physics: const AlwaysScrollableScrollPhysics(),
+                          padding: const EdgeInsets.only(bottom: 140),
+                          children: [
+                            const SizedBox(height: 80),
+                            Center(
+                              child: Text(
+                                _t('no_results'),
+                                style: const TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        )
+                      : GridView.builder(
+                          physics: const AlwaysScrollableScrollPhysics(),
+                          padding: const EdgeInsets.only(bottom: 140),
+                          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: crossAxisCount,
+                            crossAxisSpacing: gap,
+                            mainAxisSpacing: 16,
+                            childAspectRatio: itemWidth / itemHeight,
                           ),
+                          itemCount: categories.length,
+                          itemBuilder: (context, index) {
+                            final item = categories[index];
+                            return _CategoryCard(
+                              width: itemWidth,
+                              title: item['title']!,
+                              imageUrl: item['image']!,
+                              onTap: () => _openCategory(item['title']!),
+                            );
+                          },
                         ),
-                      )
-                    : GridView.builder(
-                  padding: const EdgeInsets.only(bottom: 140),
-                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: crossAxisCount,
-                    crossAxisSpacing: gap,
-                    mainAxisSpacing: 16,
-                    childAspectRatio: itemWidth / itemHeight,
-                  ),
-                  itemCount: categories.length,
-                  itemBuilder: (context, index) {
-                    final item = categories[index];
-                    return _CategoryCard(
-                      width: itemWidth,
-                      title: item['title']!,
-                      imageUrl: item['image']!,
-                      onTap: () => _openCategory(item['title']!),
-                    );
-                  },
                 ),
               ),
             ),
@@ -2544,10 +2706,10 @@ class _HomeScreenState extends State<HomeScreen> {
                   if (!mounted) return;
                   setState(() {
                     _selectedIndex = 2;
-                    _profilePage = _ProfilePage.orders;
                     _showCart = false;
                     _showCheckout = false;
                   });
+                  _setProfilePage(_ProfilePage.orders);
                 },
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color(0xFF6FB833),
@@ -2568,10 +2730,10 @@ class _HomeScreenState extends State<HomeScreen> {
                   if (!mounted) return;
                   setState(() {
                     _selectedIndex = 0;
-                    _profilePage = _ProfilePage.main;
                     _showCart = false;
                     _showCheckout = false;
                   });
+                  _setProfilePage(_ProfilePage.main);
                 },
                 style: OutlinedButton.styleFrom(
                   side: const BorderSide(color: Color(0xFF8C0F16)),
@@ -2750,6 +2912,8 @@ class _HomeScreenState extends State<HomeScreen> {
             return <String, String>{
               'id': (row['id'] ?? '').toString(),
               'category_id': (row['category_id'] ?? categoryId).toString(),
+              'category_title_ru': (row['category_name_ru'] ?? title).toString(),
+              'category_title_uz': (row['category_name_uz'] ?? title).toString(),
               'title_ru': (row['title_ru'] ?? '').toString(),
               'title_uz': (row['title_uz'] ?? '').toString(),
               'title': (row['title_ru'] ?? '').toString(),
@@ -3298,7 +3462,15 @@ class _HomeScreenState extends State<HomeScreen> {
       final body = jsonDecode(response.body) as Map<String, dynamic>;
       final id = body['id'];
       if (id is int) return id;
-      return int.tryParse(id?.toString() ?? '');
+      final parsed = int.tryParse(id?.toString() ?? '');
+      if (parsed != null) return parsed;
+      final item = body['item'];
+      if (item is Map) {
+        final nestedId = item['id'];
+        if (nestedId is int) return nestedId;
+        return int.tryParse(nestedId?.toString() ?? '');
+      }
+      return null;
     } catch (_) {
       return null;
     }
@@ -3552,6 +3724,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _registerPasswordController.clear();
       _addressIdByValue.clear();
     });
+    _syncOrdersAutoRefresh();
     _persistProfileData();
   }
 
@@ -3570,11 +3743,13 @@ class _HomeScreenState extends State<HomeScreen> {
       _registerPasswordController.clear();
       _addressIdByValue.clear();
     });
+    _syncOrdersAutoRefresh();
     _persistProfileData();
   }
 
   @override
   void dispose() {
+    _ordersRefreshTimer?.cancel();
     _phoneController.dispose();
     _passwordController.dispose();
     _registerNameController.dispose();
@@ -3772,8 +3947,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             ),
                             const SizedBox(height: 6),
                             Text(
-                              _selectedCategoryTitle ??
-                                  '\u041a\u0430\u0442\u0435\u0433\u043e\u0440\u0438\u044f \u0442\u043e\u0432\u0430\u0440\u0430',
+                              _productCategoryTitle(product),
                               style: const TextStyle(
                                 fontSize: 12,
                                 color: Colors.white70,
@@ -4485,11 +4659,11 @@ class _HomeScreenState extends State<HomeScreen> {
                       )
                     : _TopBarWithBack(
                         title: _profilePageTitle(),
-                        onBack: () => setState(() {
-                          _profilePage = _profilePage == _ProfilePage.orderDetails
+                        onBack: () => _setProfilePage(
+                          _profilePage == _ProfilePage.orderDetails
                               ? _ProfilePage.orders
-                              : _ProfilePage.main;
-                        }),
+                              : _ProfilePage.main,
+                        ),
                         onCartTap: _openCart,
                         hasCartItems: _cartItems.isNotEmpty,
                       ),
@@ -4589,9 +4763,13 @@ class _HomeScreenState extends State<HomeScreen> {
                   alignment: Alignment.topCenter,
                   child: SizedBox(
                     width: contentWidth,
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 140),
-                      child: _buildAuthorizedProfileContent(),
+                    child: RefreshIndicator(
+                      onRefresh: _refreshProfilePageData,
+                      child: SingleChildScrollView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 140),
+                        child: _buildAuthorizedProfileContent(),
+                      ),
                     ),
                   ),
                 ),
@@ -4715,25 +4893,25 @@ class _HomeScreenState extends State<HomeScreen> {
         _ProfileMenuRow(
           icon: Icons.location_on_outlined,
           title: _t('addresses'),
-          onTap: () => setState(() => _profilePage = _ProfilePage.addresses),
+          onTap: () => _setProfilePage(_ProfilePage.addresses),
         ),
         const SizedBox(height: 8),
         _ProfileMenuRow(
           icon: Icons.receipt_long_outlined,
           title: _t('orders'),
-          onTap: () => setState(() => _profilePage = _ProfilePage.orders),
+          onTap: () => _setProfilePage(_ProfilePage.orders),
         ),
         const SizedBox(height: 8),
         _ProfileMenuRow(
           icon: Icons.stars_outlined,
           title: _t('bonuses'),
-          onTap: () => setState(() => _profilePage = _ProfilePage.bonuses),
+          onTap: () => _setProfilePage(_ProfilePage.bonuses),
         ),
         const SizedBox(height: 8),
         _ProfileMenuRow(
           icon: Icons.settings_outlined,
           title: _t('settings'),
-          onTap: () => setState(() => _profilePage = _ProfilePage.settings),
+          onTap: () => _setProfilePage(_ProfilePage.settings),
         ),
         const SizedBox(height: 8),
         _ProfileMenuRow(
@@ -4943,8 +5121,8 @@ class _HomeScreenState extends State<HomeScreen> {
   void _openOrderDetails(Map<String, String> order) {
     setState(() {
       _openedOrder = Map<String, String>.from(order);
-      _profilePage = _ProfilePage.orderDetails;
     });
+    _setProfilePage(_ProfilePage.orderDetails);
   }
 
   String _displayOrderStatus(String raw) {
@@ -5447,6 +5625,12 @@ class _HomeScreenState extends State<HomeScreen> {
 
     if (createdAddressId != null && _customerId != null) {
       await _loadAddressesFromApi(_customerId!);
+      if (!_userAddresses.contains(newAddress)) {
+        setState(() {
+          _userAddresses.add(newAddress);
+          _addressIdByValue[newAddress] = createdAddressId!;
+        });
+      }
     } else {
       setState(() {
         _userAddresses.add(newAddress);
