@@ -180,6 +180,8 @@ class _HomeScreenState extends State<HomeScreen> {
   static const _prefsKeyOrderHistory = 'profile_order_history_json';
   static const _prefsKeyBonusPoints = 'profile_bonus_points';
   static const _prefsKeyBonusHistory = 'profile_bonus_history_json';
+  static const _prefsKeyBootstrapCache = 'bootstrap_cache_json';
+  static const _prefsKeyBootstrapCacheTs = 'bootstrap_cache_ts';
   static const _defaultApiBaseUrl = 'https://tomir-admin.uz';
   static const _apiBaseUrl = String.fromEnvironment(
     'API_BASE_URL',
@@ -212,6 +214,9 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _authOpenedFromCheckout = false;
   bool _didPrecacheImages = false;
   bool _languageChooserShown = false;
+  bool _showSplash = true;
+  bool _splashMinElapsed = false;
+  bool _bootstrapCompleted = false;
   bool _isBootstrapLoading = true;
   bool _bootstrapReady = false;
   String? _authError;
@@ -257,6 +262,7 @@ class _HomeScreenState extends State<HomeScreen> {
   String _companyPhone = '';
   String _companyWorkTime = '';
   String _companyDescription = '';
+  Timer? _splashTimer;
 
   static const Map<String, Map<String, String>> _i18n = {
     'ru': {
@@ -308,6 +314,11 @@ class _HomeScreenState extends State<HomeScreen> {
       'order_status_canceled': '\u041e\u0442\u043c\u0435\u043d\u0435\u043d',
       'orders_empty': '\u0417\u0430\u043a\u0430\u0437\u043e\u0432 \u043f\u043e\u043a\u0430 \u043d\u0435\u0442',
       'order_items_title': '\u0422\u043e\u0432\u0430\u0440\u044b \u0432 \u0437\u0430\u043a\u0430\u0437\u0435',
+      'courier_info': '\u0414\u0430\u043d\u043d\u044b\u0435 \u0434\u043e\u0441\u0442\u0430\u0432\u0449\u0438\u043a\u0430',
+      'courier_name': '\u0418\u043c\u044f',
+      'courier_phone': '\u0422\u0435\u043b\u0435\u0444\u043e\u043d',
+      'courier_car': '\u041c\u0430\u0448\u0438\u043d\u0430',
+      'call_courier': '\u041f\u043e\u0437\u0432\u043e\u043d\u0438\u0442\u044c \u0434\u043e\u0441\u0442\u0430\u0432\u0449\u0438\u043a\u0443',
       'order_details': '\u0414\u0435\u0442\u0430\u043b\u0438 \u0437\u0430\u043a\u0430\u0437\u0430',
       'order_number': '\u041d\u043e\u043c\u0435\u0440',
       'order_status': '\u0421\u0442\u0430\u0442\u0443\u0441',
@@ -368,6 +379,11 @@ class _HomeScreenState extends State<HomeScreen> {
       'order_status_canceled': 'Bekor qilindi',
       'orders_empty': 'Buyurtmalar hali yo\'q',
       'order_items_title': 'Buyurtmadagi mahsulotlar',
+      'courier_info': 'Yetkazuvchi ma\'lumotlari',
+      'courier_name': 'Ism',
+      'courier_phone': 'Telefon',
+      'courier_car': 'Mashina',
+      'call_courier': 'Yetkazuvchiga qo\'ng\'iroq qilish',
       'order_details': 'Buyurtma tafsilotlari',
       'order_number': 'Raqam',
       'order_status': 'Holat',
@@ -385,6 +401,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   String _t(String key) =>
       _i18n[_selectedLanguage]?[key] ?? _i18n['ru']![key] ?? key;
+  String _tr(String ru, String uz) => _isUz ? uz : ru;
 
   String _localText(Map<String, String> item, String field) {
     final localized = _isUz ? item['${field}_uz'] : item['${field}_ru'];
@@ -663,6 +680,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   final List<Map<String, String>> _deals = [];
   final List<Map<String, String>> _categoryProducts = [];
+  final Map<String, List<Map<String, String>>> _categoryProductsCache = {};
 
   final List<String> _bannerImages = [];
   final List<String> _pickupPoints = [];
@@ -702,7 +720,13 @@ class _HomeScreenState extends State<HomeScreen> {
         buffer.write(' ');
       }
     }
-    return '${buffer.toString().trim()} сум';
+    final sumLabel = _isUz ? "so'm" : 'сум';
+    return '${buffer.toString().trim()} $sumLabel';
+  }
+
+  num _numFromDynamic(dynamic raw) {
+    if (raw is num) return raw;
+    return num.tryParse(raw?.toString() ?? '') ?? 0;
   }
 
   String _absoluteUrl(String raw) {
@@ -726,6 +750,235 @@ class _HomeScreenState extends State<HomeScreen> {
     return [''];
   }
 
+  Map<String, String> _parseProductRow(
+    Map<String, dynamic> row, {
+    required Map<String, String> categoryTitleRuById,
+    required Map<String, String> categoryTitleUzById,
+    String fallbackCategoryRu = '',
+    String fallbackCategoryUz = '',
+  }) {
+    final images = (row['images'] as List<dynamic>? ?? const []);
+    final imageUrls = images
+        .map((e) => _absoluteUrl(e.toString()))
+        .where((url) => url.isNotEmpty)
+        .toList(growable: false);
+    final image = imageUrls.isNotEmpty ? imageUrls.first : '';
+    final categoryId = (row['category_id'] ?? '').toString();
+    final isPromo = (row['is_promo'] ?? 0).toString() == '1';
+    final isTop = (row['is_top'] ?? 0).toString() == '1';
+    final basePrice = _numFromDynamic(row['price']);
+    final promoPrice = _numFromDynamic(
+      row['promo_price'] ?? row['discounted_price'],
+    );
+    final oldPrice = _numFromDynamic(row['old_price']);
+    final currentPrice = isPromo && promoPrice > 0 ? promoPrice : basePrice;
+    final oldPriceDisplay =
+        isPromo && oldPrice > 0 ? _formatSum(oldPrice) : '';
+
+    return <String, String>{
+      'id': (row['id'] ?? '').toString(),
+      'category_id': categoryId,
+      'category_title_ru':
+          (row['category_name_ru'] ?? '').toString().trim().isNotEmpty
+          ? (row['category_name_ru'] ?? '').toString()
+          : (categoryTitleRuById[categoryId] ?? fallbackCategoryRu),
+      'category_title_uz':
+          (row['category_name_uz'] ?? '').toString().trim().isNotEmpty
+          ? (row['category_name_uz'] ?? '').toString()
+          : (categoryTitleUzById[categoryId] ?? fallbackCategoryUz),
+      'title_ru': (row['title_ru'] ?? '').toString(),
+      'title_uz': (row['title_uz'] ?? '').toString(),
+      'title': (row['title_ru'] ?? '').toString(),
+      'subtitle_ru': (row['description_text_ru'] ?? '').toString(),
+      'subtitle_uz': (row['description_text_uz'] ?? '').toString(),
+      'subtitle': (row['description_text_ru'] ?? '').toString(),
+      'price': _formatSum(currentPrice),
+      'old_price_display': oldPriceDisplay,
+      'is_promo': isPromo ? '1' : '0',
+      'is_top': isTop ? '1' : '0',
+      'image': image,
+      'images': imageUrls.join('|||'),
+    };
+  }
+
+  bool _applyBootstrapData(Map<String, dynamic> data) {
+    final banners = (data['banners'] as List<dynamic>? ?? const []);
+    final categories = (data['categories'] as List<dynamic>? ?? const []);
+    final products = (data['products'] as List<dynamic>? ?? const []);
+    final branches = (data['branches'] as List<dynamic>? ?? const []);
+    final company = data['company'] as Map<String, dynamic>?;
+
+    final nextBannerImages = banners
+        .map((row) => row as Map<String, dynamic>)
+        .map((row) => _absoluteUrl((row['image_url'] ?? '').toString()))
+        .where((url) => url.isNotEmpty)
+        .toList(growable: false);
+
+    final nextCategories = categories
+        .map((row) => row as Map<String, dynamic>)
+        .map(
+          (row) => <String, String>{
+            'id': (row['id'] ?? '').toString(),
+            'title_ru': (row['name_ru'] ?? '').toString(),
+            'title_uz': (row['name_uz'] ?? '').toString(),
+            'title': (row['name_ru'] ?? '').toString(),
+            'image': _absoluteUrl((row['image_url'] ?? '').toString()),
+          },
+        )
+        .where((row) => (row['title_ru'] ?? '').isNotEmpty)
+        .toList(growable: false);
+    final categoryTitleRuById = <String, String>{
+      for (final c in nextCategories)
+        (c['id'] ?? ''): (c['title_ru'] ?? '').toString(),
+    };
+    final categoryTitleUzById = <String, String>{
+      for (final c in nextCategories)
+        (c['id'] ?? ''): (c['title_uz'] ?? '').toString(),
+    };
+
+    final allProducts = products
+        .map((row) => row as Map<String, dynamic>)
+        .where((row) => (row['is_active'] ?? 1) == 1)
+        .map(
+          (row) => _parseProductRow(
+            row,
+            categoryTitleRuById: categoryTitleRuById,
+            categoryTitleUzById: categoryTitleUzById,
+          ),
+        )
+        .where((row) => (row['title_ru'] ?? '').isNotEmpty)
+        .toList(growable: false);
+    final topProductsRows =
+        (data['topProducts'] as List<dynamic>? ??
+            data['top_products'] as List<dynamic>? ??
+            const []);
+    final promoProductsRows =
+        (data['promoProducts'] as List<dynamic>? ??
+            data['promo_products'] as List<dynamic>? ??
+            const []);
+    final nextTopProducts = topProductsRows.isNotEmpty
+        ? topProductsRows
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .where((row) => (row['is_active'] ?? 1) == 1)
+            .map(
+              (row) => _parseProductRow(
+                row,
+                categoryTitleRuById: categoryTitleRuById,
+                categoryTitleUzById: categoryTitleUzById,
+              ),
+            )
+            .where((row) => (row['title_ru'] ?? '').isNotEmpty)
+            .toList(growable: false)
+        : allProducts.where((p) => (p['is_top'] ?? '') == '1').toList(growable: false);
+    final nextPromoProducts = promoProductsRows.isNotEmpty
+        ? promoProductsRows
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .where((row) => (row['is_active'] ?? 1) == 1)
+            .map(
+              (row) => _parseProductRow(
+                row,
+                categoryTitleRuById: categoryTitleRuById,
+                categoryTitleUzById: categoryTitleUzById,
+              ),
+            )
+            .where((row) => (row['title_ru'] ?? '').isNotEmpty)
+            .toList(growable: false)
+        : allProducts
+              .where((p) => (p['is_promo'] ?? '') == '1')
+              .toList(growable: false);
+
+    final nextPickupPoints = branches
+        .map((row) => row as Map<String, dynamic>)
+        .where((row) => (row['is_active'] ?? 1) == 1)
+        .map((row) {
+          final name = (row['name'] ?? row['title'] ?? '').toString().trim();
+          final address = (row['address'] ?? '').toString().trim();
+          if (name.isNotEmpty && address.isNotEmpty) return '$name: $address';
+          return name.isNotEmpty ? name : address;
+        })
+        .where((e) => e.isNotEmpty)
+        .toList(growable: false);
+
+    if (!mounted) return false;
+    setState(() {
+      _categoryProductsCache.clear();
+      _bannerImages
+        ..clear()
+        ..addAll(nextBannerImages);
+
+      _categories
+        ..clear()
+        ..addAll(nextCategories);
+
+      _topProducts
+        ..clear()
+        ..addAll((nextTopProducts.isNotEmpty ? nextTopProducts : allProducts).take(8));
+
+      _deals
+        ..clear()
+        ..addAll((nextPromoProducts.isNotEmpty ? nextPromoProducts : allProducts).take(8));
+
+      _pickupPoints
+        ..clear()
+        ..addAll(nextPickupPoints);
+
+      _companyName = (company?['name'] ?? company?['title'] ?? '').toString();
+      _companyAddress = (company?['address'] ?? '').toString();
+      _companyPhone = (company?['phone'] ?? '').toString();
+      _companyWorkTime =
+          (company?['work_time'] ?? company?['working_hours'] ?? '')
+              .toString();
+      _companyDescription =
+          (company?['description'] ?? company?['about'] ?? '').toString();
+    });
+    _precacheBootstrapImages();
+    return true;
+  }
+
+  Future<void> _precacheBootstrapImages() async {
+    if (!mounted) return;
+    final urls = <String>{
+      ..._bannerImages.where((e) => e.isNotEmpty),
+      ..._categories.map((e) => e['image'] ?? '').where((e) => e.isNotEmpty),
+      ..._topProducts.map((e) => e['image'] ?? '').where((e) => e.isNotEmpty),
+      ..._deals.map((e) => e['image'] ?? '').where((e) => e.isNotEmpty),
+    }.take(24);
+    for (final url in urls) {
+      unawaited(
+        precacheImage(
+          NetworkImage(url),
+          context,
+          onError: (Object _, StackTrace? __) {},
+        ),
+      );
+    }
+  }
+
+  Future<bool> _loadBootstrapFromCache() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_prefsKeyBootstrapCache);
+      if (raw == null || raw.isEmpty) return false;
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      final data = decoded['data'] is Map<String, dynamic>
+          ? decoded['data'] as Map<String, dynamic>
+          : decoded;
+      return _applyBootstrapData(data);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _saveBootstrapCache(Map<String, dynamic> payload) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefsKeyBootstrapCache, jsonEncode(payload));
+      await prefs.setInt(_prefsKeyBootstrapCacheTs, DateTime.now().millisecondsSinceEpoch);
+    } catch (_) {}
+  }
+
   Future<bool> _loadBootstrapFromAdmin() async {
     try {
       final uri = Uri.parse('$_apiBaseUrl/api/mobile/bootstrap');
@@ -737,129 +990,11 @@ class _HomeScreenState extends State<HomeScreen> {
       final payload = jsonDecode(response.body) as Map<String, dynamic>;
       final data = payload['data'] as Map<String, dynamic>?;
       if (data == null) return false;
-
-      final banners = (data['banners'] as List<dynamic>? ?? const []);
-      final categories = (data['categories'] as List<dynamic>? ?? const []);
-      final products = (data['products'] as List<dynamic>? ?? const []);
-      final branches = (data['branches'] as List<dynamic>? ?? const []);
-      final company = data['company'] as Map<String, dynamic>?;
-
-      final nextBannerImages = banners
-          .map((row) => row as Map<String, dynamic>)
-          .map((row) => _absoluteUrl((row['image_url'] ?? '').toString()))
-          .where((url) => url.isNotEmpty)
-          .toList(growable: false);
-
-      final nextCategories = categories
-          .map((row) => row as Map<String, dynamic>)
-          .map(
-            (row) => <String, String>{
-              'id': (row['id'] ?? '').toString(),
-              'title_ru': (row['name_ru'] ?? '').toString(),
-              'title_uz': (row['name_uz'] ?? '').toString(),
-              'title': (row['name_ru'] ?? '').toString(),
-              'image': _absoluteUrl((row['image_url'] ?? '').toString()),
-            },
-          )
-          .where((row) => (row['title_ru'] ?? '').isNotEmpty)
-          .toList(growable: false);
-      final categoryTitleRuById = <String, String>{
-        for (final c in nextCategories)
-          (c['id'] ?? ''): (c['title_ru'] ?? '').toString(),
-      };
-      final categoryTitleUzById = <String, String>{
-        for (final c in nextCategories)
-          (c['id'] ?? ''): (c['title_uz'] ?? '').toString(),
-      };
-
-      final nextProducts = products
-          .map((row) => row as Map<String, dynamic>)
-          .where((row) => (row['is_active'] ?? 1) == 1)
-          .map((row) {
-            final images = (row['images'] as List<dynamic>? ?? const []);
-            final imageUrls = images
-                .map((e) => _absoluteUrl(e.toString()))
-                .where((url) => url.isNotEmpty)
-                .toList(growable: false);
-            final image = imageUrls.isNotEmpty ? imageUrls.first : '';
-            final subtitleRu = (row['description_text_ru'] ?? '').toString();
-            final subtitleUz = (row['description_text_uz'] ?? '').toString();
-            final rawPrice = row['price'];
-            final priceValue = rawPrice is num
-                ? rawPrice
-                : num.tryParse(rawPrice?.toString() ?? '0') ?? 0;
-            final categoryId = (row['category_id'] ?? '').toString();
-            return <String, String>{
-              'id': (row['id'] ?? '').toString(),
-              'category_id': categoryId,
-              'category_title_ru':
-                  (row['category_name_ru'] ?? '').toString().trim().isNotEmpty
-                  ? (row['category_name_ru'] ?? '').toString()
-                  : (categoryTitleRuById[categoryId] ?? ''),
-              'category_title_uz':
-                  (row['category_name_uz'] ?? '').toString().trim().isNotEmpty
-                  ? (row['category_name_uz'] ?? '').toString()
-                  : (categoryTitleUzById[categoryId] ?? ''),
-              'title_ru': (row['title_ru'] ?? '').toString(),
-              'title_uz': (row['title_uz'] ?? '').toString(),
-              'title': (row['title_ru'] ?? '').toString(),
-              'subtitle_ru': subtitleRu,
-              'subtitle_uz': subtitleUz,
-              'subtitle': subtitleRu,
-              'price': _formatSum(priceValue),
-              'image': image,
-                'images': imageUrls.join('|||'),
-            };
-          })
-          .where((row) => (row['title_ru'] ?? '').isNotEmpty)
-          .toList(growable: false);
-
-      final nextPickupPoints = branches
-          .map((row) => row as Map<String, dynamic>)
-          .where((row) => (row['is_active'] ?? 1) == 1)
-          .map((row) {
-            final name = (row['name'] ?? row['title'] ?? '').toString().trim();
-            final address = (row['address'] ?? '').toString().trim();
-            if (name.isNotEmpty && address.isNotEmpty) return '$name: $address';
-            return name.isNotEmpty ? name : address;
-          })
-          .where((e) => e.isNotEmpty)
-          .toList(growable: false);
-
-      if (!mounted) return false;
-      setState(() {
-        _bannerImages
-          ..clear()
-          ..addAll(nextBannerImages);
-
-        _categories
-          ..clear()
-          ..addAll(nextCategories);
-
-        _topProducts
-          ..clear()
-          ..addAll(nextProducts.take(4));
-
-        _deals
-          ..clear()
-          ..addAll(nextProducts.skip(4).take(4).isNotEmpty
-              ? nextProducts.skip(4).take(4)
-              : nextProducts.take(4));
-
-        _pickupPoints
-          ..clear()
-          ..addAll(nextPickupPoints);
-
-        _companyName = (company?['name'] ?? company?['title'] ?? '').toString();
-        _companyAddress = (company?['address'] ?? '').toString();
-        _companyPhone = (company?['phone'] ?? '').toString();
-        _companyWorkTime =
-            (company?['work_time'] ?? company?['working_hours'] ?? '')
-                .toString();
-        _companyDescription =
-            (company?['description'] ?? company?['about'] ?? '').toString();
-      });
-      return true;
+      final applied = _applyBootstrapData(data);
+      if (applied) {
+        unawaited(_saveBootstrapCache({'data': data}));
+      }
+      return applied;
     } catch (_) {
       return false;
     }
@@ -869,24 +1004,54 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _bannerController = PageController();
+    _startSplashFlow();
     _loadPersistedProfileData();
     _loadBootstrapGate();
   }
 
+  void _startSplashFlow() {
+    _splashTimer?.cancel();
+    _splashTimer = Timer(const Duration(milliseconds: 1500), () {
+      if (!mounted) return;
+      _splashMinElapsed = true;
+      _updateSplashVisibility();
+    });
+  }
+
+  void _updateSplashVisibility() {
+    final next = !(_splashMinElapsed && _bootstrapCompleted);
+    if (_showSplash == next) return;
+    setState(() => _showSplash = next);
+  }
+
   Future<void> _loadBootstrapGate() async {
+    if (!mounted) return;
+    final hasCached = await _loadBootstrapFromCache();
     if (!mounted) return;
     setState(() {
       _isBootstrapLoading = true;
       _bootstrapError = null;
+      if (hasCached) {
+        _bootstrapReady = true;
+        _bootstrapCompleted = true;
+      }
     });
+    if (hasCached) {
+      _updateSplashVisibility();
+    }
     final ok = await _loadBootstrapFromAdmin();
     if (!mounted) return;
     setState(() {
       _isBootstrapLoading = false;
-      _bootstrapReady = ok;
-      _bootstrapError = ok ? null : 'Нет подключения к интернету или сервер недоступен';
+      _bootstrapReady = ok || hasCached;
+      _bootstrapCompleted = true;
+      _bootstrapError = (ok || hasCached)
+          ? null
+          : '??? ??????????? ? ????????? ??? ?????? ??????????';
     });
+    _updateSplashVisibility();
   }
+
 
   Future<void> _syncAuthorizedData() async {
     if (_customerId == null) return;
@@ -999,7 +1164,7 @@ class _HomeScreenState extends State<HomeScreen> {
           .whereType<Map>()
           .map((e) => Map<String, dynamic>.from(e))
           .map((row) {
-            final idRaw = row['id'];
+            final idRaw = row['id'] ?? row['address_id'] ?? row['addressId'];
             final id = idRaw is int ? idRaw : int.tryParse(idRaw?.toString() ?? '');
             final label = (row['label'] ?? row['name'] ?? '').toString().trim();
             final line = (row['addressLine'] ??
@@ -1057,12 +1222,17 @@ class _HomeScreenState extends State<HomeScreen> {
         final total = totalRaw is num
             ? totalRaw.toInt()
             : int.tryParse(totalRaw?.toString() ?? '0') ?? 0;
+        final courier = _extractCourier(row);
         final mapped = <String, String>{
           'number': '#${row['id'] ?? '-'}',
           'status': status,
           'total': _formatMoney(total),
           'date': dt != null ? _formatOrderDate(dt) : '-',
           'items_count': listItems.length.toString(),
+          if ((courier['name'] ?? '').isNotEmpty) 'courier_name': courier['name']!,
+          if ((courier['phone'] ?? '').isNotEmpty) 'courier_phone': courier['phone']!,
+          if ((courier['car_number'] ?? '').isNotEmpty)
+            'courier_car_number': courier['car_number']!,
         };
         if (_isActiveOrderStatus(status)) {
           nextActive.add(mapped);
@@ -1089,6 +1259,35 @@ class _HomeScreenState extends State<HomeScreen> {
         }
       });
     } catch (_) {}
+  }
+
+  Map<String, String> _extractCourier(Map<String, dynamic> orderRow) {
+    final courierRaw = orderRow['courier'];
+    final courier = courierRaw is Map
+        ? <String, dynamic>{...Map<String, dynamic>.from(courierRaw)}
+        : <String, dynamic>{};
+    courier.putIfAbsent('courier_name', () => orderRow['courier_name']);
+    courier.putIfAbsent('courier_phone', () => orderRow['courier_phone']);
+    courier.putIfAbsent(
+      'courier_car_number',
+      () => orderRow['courier_car_number'],
+    );
+    String pick(List<String> keys) {
+      for (final key in keys) {
+        final value = (courier[key] ?? '').toString().trim();
+        if (value.isNotEmpty && value.toLowerCase() != 'null') return value;
+      }
+      return '';
+    }
+
+    final name = pick(['courier_name', 'name', 'full_name']);
+    final phone = pick(['courier_phone', 'phone', 'phone_number']);
+    final car = pick(['courier_car_number', 'car_number', 'car']);
+    return {
+      if (name.isNotEmpty) 'name': name,
+      if (phone.isNotEmpty) 'phone': phone,
+      if (car.isNotEmpty) 'car_number': car,
+    };
   }
 
   void _syncOrdersAutoRefresh() {
@@ -1144,6 +1343,10 @@ class _HomeScreenState extends State<HomeScreen> {
     final contentWidth = maxWidth < designContentWidth
         ? maxWidth
         : designContentWidth;
+
+    if (_showSplash) {
+      return _buildSplashScreen();
+    }
 
     if (!_bootstrapReady) {
       return Scaffold(
@@ -1328,10 +1531,10 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
               const SizedBox(height: 14),
-              const Text(
-                'Интернет недоступен',
+              Text(
+                _tr('Интернет недоступен', 'Internet mavjud emas'),
                 textAlign: TextAlign.center,
-                style: TextStyle(
+                style: const TextStyle(
                   fontSize: 24,
                   fontWeight: FontWeight.w800,
                   color: Color(0xFF8C0F16),
@@ -1340,7 +1543,10 @@ class _HomeScreenState extends State<HomeScreen> {
               const SizedBox(height: 8),
               Text(
                 _bootstrapError ??
-                    'Проверьте подключение и повторите попытку.',
+                    _tr(
+                      'Проверьте подключение и повторите попытку.',
+                      'Internetni tekshirib, qayta urinib ko\'ring.',
+                    ),
                 textAlign: TextAlign.center,
                 style: const TextStyle(
                   fontSize: 14,
@@ -1374,7 +1580,9 @@ class _HomeScreenState extends State<HomeScreen> {
                         )
                       : const Icon(Icons.refresh_rounded),
                   label: Text(
-                    _isBootstrapLoading ? 'Проверка...' : 'Повторить',
+                    _isBootstrapLoading
+                        ? _tr('Проверка...', 'Tekshirilmoqda...')
+                        : _tr('Повторить', 'Qayta urinish'),
                     style: const TextStyle(
                       fontSize: 15,
                       fontWeight: FontWeight.w700,
@@ -1383,6 +1591,56 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSplashScreen() {
+    return Scaffold(
+      body: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0xFF8C0F16), Color(0xFF6FB833)],
+          ),
+        ),
+        child: Center(
+          child: TweenAnimationBuilder<double>(
+            tween: Tween<double>(begin: 0.96, end: 1.04),
+            duration: const Duration(milliseconds: 900),
+            curve: Curves.easeInOut,
+            builder: (context, scale, child) {
+              return Transform.scale(
+                scale: scale,
+                child: child,
+              );
+            },
+            onEnd: () {
+              if (!mounted || !_showSplash) return;
+              setState(() {});
+            },
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Image.asset(
+                  'assets/icons/logo_v3.png',
+                  width: 220,
+                  fit: BoxFit.contain,
+                ),
+                const SizedBox(height: 18),
+                const SizedBox(
+                  width: 28,
+                  height: 28,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2.4,
+                    valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -1523,8 +1781,11 @@ class _HomeScreenState extends State<HomeScreen> {
                                   title: item['title']!,
                                   subtitle: item['subtitle']!,
                                   price: item['price']!,
-                                  imageUrl: item['image']!,
-                                  onTap: () => _openProduct(item),
+                                oldPrice: item['old_price_display'] ?? '',
+                                discountLabel: _tr('Скидка', 'Chegirma'),
+                                addLabel: _t('add'),
+                                imageUrl: item['image']!,
+                                onTap: () => _openProduct(item),
                                   qty: _getCartQty(item['title']!),
                                   onAddTap: () => _addToCart(item),
                                   onIncreaseTap: () => _increaseProductQty(item),
@@ -1551,8 +1812,11 @@ class _HomeScreenState extends State<HomeScreen> {
                                   title: item['title']!,
                                   subtitle: item['subtitle']!,
                                   price: item['price']!,
-                                  imageUrl: item['image']!,
-                                  onTap: () => _openProduct(item),
+                                oldPrice: item['old_price_display'] ?? '',
+                                discountLabel: _tr('Скидка', 'Chegirma'),
+                                addLabel: _t('add'),
+                                imageUrl: item['image']!,
+                                onTap: () => _openProduct(item),
                                   qty: _getCartQty(item['title']!),
                                   onAddTap: () => _addToCart(item),
                                   onIncreaseTap: () => _increaseProductQty(item),
@@ -1673,6 +1937,9 @@ class _HomeScreenState extends State<HomeScreen> {
                                     title: item['title']!,
                                     subtitle: item['subtitle']!,
                                     price: item['price']!,
+                                    oldPrice: item['old_price_display'] ?? '',
+                                    discountLabel: _tr('Скидка', 'Chegirma'),
+                                    addLabel: _t('add'),
                                     imageUrl: item['image']!,
                                     onTap: () => _openProduct(item),
                                     qty: _getCartQty(item['title']!),
@@ -1837,7 +2104,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         child: _cartItems.isEmpty
                             ? Center(
                                 child: Text(
-                                  '${_t('cart')} пуста',
+                                  _tr('Корзина пуста', 'Savat bo\'sh'),
                                   style: TextStyle(
                                     fontSize: 16,
                                     fontWeight: FontWeight.w600,
@@ -2039,17 +2306,17 @@ class _HomeScreenState extends State<HomeScreen> {
                         child: Column(
                           children: [
                             _CartTotalRow(
-                              label: '\u0422\u043e\u0432\u0430\u0440\u044b',
+                              label: _tr('Товары', 'Mahsulotlar'),
                               value: _formatMoney(goodsTotal),
                             ),
                             const Divider(height: 18, color: Color(0xFFE8E1DE)),
                             _CartTotalRow(
-                              label: '\u0414\u043e\u0441\u0442\u0430\u0432\u043a\u0430',
+                              label: _tr('Доставка', 'Yetkazib berish'),
                               value: _formatMoney(delivery),
                             ),
                             const Divider(height: 22, color: Color(0xFFE8E1DE)),
                             _CartTotalRow(
-                              label: '\u041e\u0431\u0449\u0430\u044f \u0441\u0443\u043c\u043c\u0430',
+                              label: _tr('Общая сумма', 'Umumiy summa'),
                               value: _formatMoney(total),
                               isBold: true,
                             ),
@@ -2085,12 +2352,12 @@ class _HomeScreenState extends State<HomeScreen> {
                             ),
                           ),
                           const SizedBox(width: 10),
-                          const Expanded(
+                          Expanded(
                             child: Text(
-                              '\u0412\u044b\u0431\u0440\u0430\u0442\u044c \u0432\u0441\u0451',
+                              _tr('Выбрать всё', 'Hammasini tanlash'),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(fontSize: 14),
+                              style: const TextStyle(fontSize: 14),
                             ),
                           ),
                           SizedBox(
@@ -2113,9 +2380,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                 ),
                                 padding: const EdgeInsets.symmetric(horizontal: 24),
                               ),
-                              child: const Text(
-                                '\u041e\u043f\u043b\u0430\u0442\u0438\u0442\u044c',
-                              ),
+                              child: Text(_t('checkout')),
                             ),
                           ),
                         ],
@@ -2189,7 +2454,7 @@ class _HomeScreenState extends State<HomeScreen> {
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 child: _CartTopBar(
-                  title: 'Оформление',
+                  title: _tr('Оформление', 'Buyurtma rasmiylashtirish'),
                   onBack: () => setState(() => _showCheckout = false),
                   onClear: () {},
                 ),
@@ -2214,8 +2479,8 @@ class _HomeScreenState extends State<HomeScreen> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'Тип заказа',
+                                Text(
+                                  _tr('Тип заказа', 'Buyurtma turi'),
                                   style: TextStyle(
                                     color: Color(0xFF8C0F16),
                                     fontSize: 14,
@@ -2227,7 +2492,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                   children: [
                                     Expanded(
                                       child: _checkoutSegmentButton(
-                                        label: 'Доставка',
+                                        label: _tr('Доставка', 'Yetkazib berish'),
                                         selected: _checkoutOrderType ==
                                             _CheckoutOrderType.delivery,
                                         onTap: () => setState(() {
@@ -2239,7 +2504,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                     const SizedBox(width: 8),
                                     Expanded(
                                       child: _checkoutSegmentButton(
-                                        label: 'Самовывоз',
+                                        label: _tr('Самовывоз', 'Olib ketish'),
                                         selected: _checkoutOrderType ==
                                             _CheckoutOrderType.pickup,
                                         onTap: () => setState(() {
@@ -2256,10 +2521,16 @@ class _HomeScreenState extends State<HomeScreen> {
                                           _CheckoutOrderType.delivery
                                       ? (_checkoutAddress?.isNotEmpty == true
                                           ? _addressTitle(_checkoutAddress!)
-                                          : 'Выберите адрес доставки')
+                                          : _tr(
+                                              'Выберите адрес доставки',
+                                              'Yetkazish manzilini tanlang',
+                                            ))
                                       : (_checkoutPickupPoint?.isNotEmpty == true
                                           ? _checkoutPickupPoint!
-                                          : 'Выберите пункт самовывоза'),
+                                          : _tr(
+                                              'Выберите пункт самовывоза',
+                                              'Olib ketish nuqtasini tanlang',
+                                            )),
                                   onTap: _checkoutOrderType ==
                                           _CheckoutOrderType.delivery
                                       ? _selectCheckoutAddress
@@ -2273,8 +2544,8 @@ class _HomeScreenState extends State<HomeScreen> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'Способ оплаты',
+                                Text(
+                                  _tr('Способ оплаты', 'To\'lov usuli'),
                                   style: TextStyle(
                                     color: Color(0xFF8C0F16),
                                     fontSize: 14,
@@ -2286,7 +2557,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                   children: [
                                     Expanded(
                                       child: _checkoutSegmentButton(
-                                        label: 'Картой',
+                                        label: _tr('Картой', 'Karta'),
                                         selected: _checkoutPaymentMethod ==
                                             _CheckoutPaymentMethod.card,
                                         onTap: () => setState(() {
@@ -2298,7 +2569,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                     const SizedBox(width: 8),
                                     Expanded(
                                       child: _checkoutSegmentButton(
-                                        label: 'Наличными',
+                                        label: _tr('Наличными', 'Naqd'),
                                         selected: _checkoutPaymentMethod ==
                                             _CheckoutPaymentMethod.cash,
                                         onTap: () => setState(() {
@@ -2314,8 +2585,8 @@ class _HomeScreenState extends State<HomeScreen> {
                                   value: _checkoutUseBonus,
                                   activeThumbColor: const Color(0xFF6FB833),
                                   contentPadding: EdgeInsets.zero,
-                                  title: const Text(
-                                    'Использовать бонусы',
+                                  title: Text(
+                                    _tr('Использовать бонусы', 'Bonuslardan foydalanish'),
                                     style: TextStyle(
                                       color: Color(0xFF8C0F16),
                                       fontSize: 14,
@@ -2333,14 +2604,17 @@ class _HomeScreenState extends State<HomeScreen> {
                                   const SizedBox(height: 6),
                                   _checkoutInput(
                                     controller: _checkoutBonusController,
-                                    hint: 'Сумма бонусов (доступно $_bonusPoints)',
+                                    hint: _tr(
+                                      'Сумма бонусов (доступно $_bonusPoints)',
+                                      'Bonus summasi (mavjud $_bonusPoints)',
+                                    ),
                                     keyboardType: TextInputType.number,
                                     onChanged: (_) => setState(() {}),
                                   ),
                                 ],
                                 const SizedBox(height: 10),
-                                const Text(
-                                  'Комментарий к заказу',
+                                Text(
+                                  _tr('Комментарий к заказу', 'Buyurtmaga izoh'),
                                   style: TextStyle(
                                     color: Color(0xFF8C0F16),
                                     fontSize: 14,
@@ -2350,7 +2624,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                 const SizedBox(height: 8),
                                 _checkoutInput(
                                   controller: _checkoutCommentController,
-                                  hint: 'Комментарий',
+                                  hint: _tr('Комментарий', 'Izoh'),
                                   minLines: 3,
                                   maxLines: 5,
                                 ),
@@ -2374,26 +2648,26 @@ class _HomeScreenState extends State<HomeScreen> {
                       child: Column(
                         children: [
                           _CartTotalRow(
-                            label: 'Товары',
+                            label: _tr('Товары', 'Mahsulotlar'),
                             value: _formatMoney(subtotal),
                           ),
                           if (_checkoutOrderType == _CheckoutOrderType.delivery) ...[
                             const Divider(height: 18, color: Color(0xFFE8E1DE)),
                             _CartTotalRow(
-                              label: 'Доставка',
+                              label: _tr('Доставка', 'Yetkazib berish'),
                               value: _formatMoney(delivery),
                             ),
                           ],
                           if (_checkoutUseBonus) ...[
                             const Divider(height: 18, color: Color(0xFFE8E1DE)),
                             _CartTotalRow(
-                              label: 'Скидка бонусами',
+                              label: _tr('Скидка бонусами', 'Bonus chegirma'),
                               value: '-${_formatMoney(bonusApplied)}',
                             ),
                           ],
                           const Divider(height: 22, color: Color(0xFFE8E1DE)),
                           _CartTotalRow(
-                            label: 'Итого',
+                            label: _tr('Итого', 'Jami'),
                             value: _formatMoney(total),
                             isBold: true,
                           ),
@@ -2414,7 +2688,9 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                         ),
                         child: Text(
-                          _isCheckoutSubmitting ? 'Оформляем...' : 'Подтвердить заказ',
+                          _isCheckoutSubmitting
+                              ? _tr('Оформляем...', 'Rasmiylashtirilmoqda...')
+                              : _tr('Подтвердить заказ', 'Buyurtmani tasdiqlash'),
                           style: const TextStyle(fontWeight: FontWeight.w700),
                         ),
                       ),
@@ -2555,10 +2831,10 @@ class _HomeScreenState extends State<HomeScreen> {
       barrierColor: Colors.black.withValues(alpha: 0.35),
       builder: (context) {
         return _SimplePickerSheet(
-          title: 'Адрес доставки',
+          title: _tr('Адрес доставки', 'Yetkazish manzili'),
           options: displayOptions,
-          emptyLabel: 'Адресов пока нет',
-          addLabel: 'Добавить адрес',
+          emptyLabel: _tr('Адресов пока нет', 'Hozircha manzillar yo\'q'),
+          addLabel: _tr('Добавить адрес', 'Manzil qo\'shish'),
           onAddTap: () async {
             Navigator.pop(context);
             await _showAddAddressDialog();
@@ -2582,9 +2858,12 @@ class _HomeScreenState extends State<HomeScreen> {
       barrierColor: Colors.black.withValues(alpha: 0.35),
       builder: (context) {
         return _SimplePickerSheet(
-          title: 'Пункт самовывоза',
+          title: _tr('Пункт самовывоза', 'Olib ketish nuqtasi'),
           options: pickupOptions,
-          emptyLabel: 'Нет пунктов самовывоза',
+          emptyLabel: _tr(
+            'Нет пунктов самовывоза',
+            'Olib ketish nuqtalari yo\'q',
+          ),
         );
       },
     );
@@ -2753,8 +3032,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
   String _addressTitle(String raw) {
     final value = raw.trim();
-    if (value.isEmpty) return 'Адрес';
-    if (RegExp(r'^\?+$').hasMatch(value)) return 'Адрес';
+    if (value.isEmpty) return _tr('Адрес', 'Manzil');
+    if (RegExp(r'^\?+$').hasMatch(value)) return _tr('Адрес', 'Manzil');
     final idx = value.indexOf(':');
     if (idx <= 0) return value;
     return value.substring(0, idx).trim();
@@ -2779,7 +3058,8 @@ class _HomeScreenState extends State<HomeScreen> {
         buf.write(' ');
       }
     }
-    return '${buf.toString()} \u0441\u0443\u043c';
+    final sumLabel = _isUz ? "so'm" : 'сум';
+    return '${buf.toString()} $sumLabel';
   }
 
   String _formatOrderDate(DateTime dt) {
@@ -2879,6 +3159,16 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() => _isCategoryLoading = false);
       return;
     }
+    final cached = _categoryProductsCache[categoryId];
+    if (cached != null && cached.isNotEmpty) {
+      if (!mounted) return;
+      setState(() {
+        _categoryProducts
+          ..clear()
+          ..addAll(cached);
+        _isCategoryLoading = false;
+      });
+    }
 
     try {
       final response = await http
@@ -2894,37 +3184,21 @@ class _HomeScreenState extends State<HomeScreen> {
       }
       final body = jsonDecode(response.body) as Map<String, dynamic>;
       final items = (body['items'] as List<dynamic>? ?? const []);
+      final categoryTitleRuById = <String, String>{categoryId: category['title_ru'] ?? title};
+      final categoryTitleUzById = <String, String>{categoryId: category['title_uz'] ?? title};
       final parsed = items
           .whereType<Map>()
           .map((e) => Map<String, dynamic>.from(e))
           .where((row) => (row['is_active'] ?? 1) == 1)
-          .map((row) {
-            final images = (row['images'] as List<dynamic>? ?? const []);
-            final imageUrls = images
-                .map((e) => _absoluteUrl(e.toString()))
-                .where((url) => url.isNotEmpty)
-                .toList(growable: false);
-            final image = imageUrls.isNotEmpty ? imageUrls.first : '';
-            final rawPrice = row['price'];
-            final priceValue = rawPrice is num
-                ? rawPrice
-                : num.tryParse(rawPrice?.toString() ?? '0') ?? 0;
-            return <String, String>{
-              'id': (row['id'] ?? '').toString(),
-              'category_id': (row['category_id'] ?? categoryId).toString(),
-              'category_title_ru': (row['category_name_ru'] ?? title).toString(),
-              'category_title_uz': (row['category_name_uz'] ?? title).toString(),
-              'title_ru': (row['title_ru'] ?? '').toString(),
-              'title_uz': (row['title_uz'] ?? '').toString(),
-              'title': (row['title_ru'] ?? '').toString(),
-              'subtitle_ru': (row['description_text_ru'] ?? '').toString(),
-              'subtitle_uz': (row['description_text_uz'] ?? '').toString(),
-              'subtitle': (row['description_text_ru'] ?? '').toString(),
-              'price': _formatSum(priceValue),
-              'image': image,
-              'images': imageUrls.join('|||'),
-            };
-          })
+          .map(
+            (row) => _parseProductRow(
+              row,
+              categoryTitleRuById: categoryTitleRuById,
+              categoryTitleUzById: categoryTitleUzById,
+              fallbackCategoryRu: title,
+              fallbackCategoryUz: title,
+            ),
+          )
           .where((row) => (row['title_ru'] ?? '').isNotEmpty)
           .toList(growable: false);
       if (!mounted) return;
@@ -2934,6 +3208,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ..addAll(parsed);
         _isCategoryLoading = false;
       });
+      _categoryProductsCache[categoryId] = List<Map<String, String>>.from(parsed);
     } catch (_) {
       if (!mounted) return;
       setState(() => _isCategoryLoading = false);
@@ -2996,19 +3271,26 @@ class _HomeScreenState extends State<HomeScreen> {
       final password = _passwordController.text;
 
       if (!_isValidPhone(phone)) {
-        setDialogState(() => localError = 'Проверьте номер телефона');
+        setDialogState(
+          () => localError = _tr('Проверьте номер телефона', 'Telefon raqamini tekshiring'),
+        );
         return;
       }
       if (password.length < 6) {
         setDialogState(
-          () => localError = 'Пароль должен быть не менее 6 символов',
+          () => localError = _tr(
+            'Пароль должен быть не менее 6 символов',
+            'Parol kamida 6 ta belgidan iborat bo\'lishi kerak',
+          ),
         );
         return;
       }
 
       final loginResult = await _loginApi(phone: phone, password: password);
       if (loginResult == null) {
-        setDialogState(() => localError = 'Неверный номер или пароль');
+        setDialogState(
+          () => localError = _tr('Неверный номер или пароль', 'Telefon yoki parol noto\'g\'ri'),
+        );
         return;
       }
       if (!mounted) return;
@@ -3036,16 +3318,21 @@ class _HomeScreenState extends State<HomeScreen> {
       final password = _registerPasswordController.text;
 
       if (fullName.isEmpty) {
-        setDialogState(() => localError = 'Введите имя и фамилию');
+        setDialogState(() => localError = _tr('Введите имя и фамилию', 'Ism va familiyani kiriting'));
         return;
       }
       if (!_isValidPhone(phone)) {
-        setDialogState(() => localError = 'Проверьте номер телефона');
+        setDialogState(
+          () => localError = _tr('Проверьте номер телефона', 'Telefon raqamini tekshiring'),
+        );
         return;
       }
       if (password.length < 6) {
         setDialogState(
-          () => localError = 'Пароль должен быть не менее 6 символов',
+          () => localError = _tr(
+            'Пароль должен быть не менее 6 символов',
+            'Parol kamida 6 ta belgidan iborat bo\'lishi kerak',
+          ),
         );
         return;
       }
@@ -3056,12 +3343,19 @@ class _HomeScreenState extends State<HomeScreen> {
         password: password,
       );
       if (createdId == null) {
-        setDialogState(() => localError = 'Не удалось зарегистрироваться');
+        setDialogState(
+          () => localError = _tr('Не удалось зарегистрироваться', 'Ro\'yxatdan o\'tib bo\'lmadi'),
+        );
         return;
       }
       final loginResult = await _loginApi(phone: phone, password: password);
       if (loginResult == null) {
-        setDialogState(() => localError = 'Аккаунт создан, но вход не выполнен');
+        setDialogState(
+          () => localError = _tr(
+            'Аккаунт создан, но вход не выполнен',
+            'Akkaunt yaratildi, lekin kirish bajarilmadi',
+          ),
+        );
         return;
       }
       if (!mounted) return;
@@ -3115,8 +3409,8 @@ class _HomeScreenState extends State<HomeScreen> {
                       mainAxisAlignment: MainAxisAlignment.center,
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                      const Text(
-                        'Добро пожаловать',
+                      Text(
+                        _tr('Добро пожаловать', 'Xush kelibsiz'),
                         style: TextStyle(
                           color: Color(0xFF8C0F16),
                           fontSize: 24,
@@ -3125,8 +3419,8 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                       if (!isRegisterModal) ...[
                         const SizedBox(height: 6),
-                        const Text(
-                          'Войдите в свой аккаунт',
+                        Text(
+                          _tr('Войдите в свой аккаунт', 'Akkauntingizga kiring'),
                           style: TextStyle(
                             color: Color(0xFF8C0F16),
                             fontSize: 16,
@@ -3158,11 +3452,11 @@ class _HomeScreenState extends State<HomeScreen> {
                                 color: Color(0xFF8C0F16),
                                 fontSize: 18,
                               ),
-                              decoration: const InputDecoration(
+                              decoration: InputDecoration(
                                 isDense: true,
                                 border: InputBorder.none,
                                 contentPadding: EdgeInsets.zero,
-                                hintText: 'Имя Фамилия',
+                                hintText: _tr('Имя Фамилия', 'Ism Familiya'),
                                 hintStyle: TextStyle(
                                   color: Color(0xFF8C0F16),
                                   fontSize: 18,
@@ -3241,11 +3535,11 @@ class _HomeScreenState extends State<HomeScreen> {
                                     color: Color(0xFF8C0F16),
                                     fontSize: 18,
                                   ),
-                                  decoration: const InputDecoration(
+                                  decoration: InputDecoration(
                                     isDense: true,
                                     border: InputBorder.none,
                                     contentPadding: EdgeInsets.zero,
-                                    hintText: 'Пароль',
+                                    hintText: _tr('Пароль', 'Parol'),
                                     hintStyle: TextStyle(
                                       color: Color(0xFF8C0F16),
                                       fontSize: 18,
@@ -3305,8 +3599,8 @@ class _HomeScreenState extends State<HomeScreen> {
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            const Text(
-                              'Уже есть аккаунт?',
+                            Text(
+                              _tr('Уже есть аккаунт?', 'Akkauntingiz bormi?'),
                               style: TextStyle(
                                 color: Color(0xFF8C0F16),
                                 fontSize: 15,
@@ -3318,8 +3612,8 @@ class _HomeScreenState extends State<HomeScreen> {
                                 isRegisterModal = false;
                                 localError = null;
                               }),
-                              child: const Text(
-                                'Войти',
+                              child: Text(
+                                _tr('Войти', 'Kirish'),
                                 style: TextStyle(
                                   color: Color(0xFF8C0F16),
                                   fontSize: 20,
@@ -3343,8 +3637,8 @@ class _HomeScreenState extends State<HomeScreen> {
                                 vertical: 6,
                               ),
                             ),
-                            child: const Text(
-                              'Создать аккаунт',
+                            child: Text(
+                              _tr('Создать аккаунт', 'Akkaunt yaratish'),
                               style: TextStyle(
                                 fontSize: 16,
                                 fontWeight: FontWeight.w700,
@@ -3635,7 +3929,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final loginResult = await _loginApi(phone: phone, password: password);
     if (loginResult == null) {
       setState(() {
-        _authError = 'Неверный номер или пароль';
+        _authError = _tr('Неверный номер или пароль', 'Telefon yoki parol noto\'g\'ri');
       });
       return;
     }
@@ -3662,19 +3956,22 @@ class _HomeScreenState extends State<HomeScreen> {
 
     if (fullName.isEmpty) {
       setState(() {
-        _authError = 'Введите имя и фамилию';
+        _authError = _tr('Введите имя и фамилию', 'Ism va familiyani kiriting');
       });
       return;
     }
     if (!_isValidPhone(phone)) {
       setState(() {
-        _authError = 'Проверьте номер телефона';
+        _authError = _tr('Проверьте номер телефона', 'Telefon raqamini tekshiring');
       });
       return;
     }
     if (password.length < 6) {
       setState(() {
-        _authError = 'Пароль должен быть не менее 6 символов';
+        _authError = _tr(
+          'Пароль должен быть не менее 6 символов',
+          'Parol kamida 6 ta belgidan iborat bo\'lishi kerak',
+        );
       });
       return;
     }
@@ -3686,14 +3983,17 @@ class _HomeScreenState extends State<HomeScreen> {
     );
     if (createdId == null) {
       setState(() {
-        _authError = 'Не удалось зарегистрироваться';
+        _authError = _tr('Не удалось зарегистрироваться', 'Ro\'yxatdan o\'tib bo\'lmadi');
       });
       return;
     }
     final loginResult = await _loginApi(phone: phone, password: password);
     if (loginResult == null) {
       setState(() {
-        _authError = 'Аккаунт создан, но вход не выполнен';
+        _authError = _tr(
+          'Аккаунт создан, но вход не выполнен',
+          'Akkaunt yaratildi, lekin kirish bajarilmadi',
+        );
       });
       return;
     }
@@ -3732,7 +4032,7 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       _isAuthorized = false;
       _customerId = null;
-      _userFullName = 'Пользователь';
+      _userFullName = '';
       _userPhone = '+998';
       _showAuth = false;
       _showRegister = false;
@@ -3749,6 +4049,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    _splashTimer?.cancel();
     _ordersRefreshTimer?.cancel();
     _phoneController.dispose();
     _passwordController.dispose();
@@ -3997,8 +4298,8 @@ class _HomeScreenState extends State<HomeScreen> {
                                               crossAxisAlignment:
                                                   CrossAxisAlignment.start,
                                               children: [
-                                                const Text(
-                                                  '\u0426\u0435\u043d\u0430:',
+                                                Text(
+                                                  _tr('Цена:', 'Narxi:'),
                                                   style: TextStyle(
                                                     color: Colors.white70,
                                                     fontSize: 12,
@@ -4036,9 +4337,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                                   Icons.shopping_bag_outlined,
                                                   size: 16,
                                                 ),
-                                                label: const Text(
-                                                  '\u0414\u043e\u0431\u0430\u0432\u0438\u0442\u044c',
-                                                ),
+                                                label: Text(_t('add')),
                                               ),
                                             ),
                                           ],
@@ -4048,8 +4347,8 @@ class _HomeScreenState extends State<HomeScreen> {
                                           crossAxisAlignment:
                                               CrossAxisAlignment.start,
                                           children: [
-                                            const Text(
-                                              '\u0426\u0435\u043d\u0430:',
+                                            Text(
+                                              _tr('Цена:', 'Narxi:'),
                                               style: TextStyle(
                                                 color: Colors.white70,
                                                 fontSize: 12,
@@ -4358,7 +4657,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
                           Text(
-                            '\u0417\u0430\u0431\u044b\u043b \u043f\u0430\u0440\u043e\u043b\u044c ?',
+                            _tr('Забыл пароль?', 'Parolni unutdingizmi?'),
                             style: TextStyle(
                               color: Color(0xFF8C0F16),
                               fontSize: 17,
@@ -4367,8 +4666,8 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                           GestureDetector(
                             onTap: _openRegisterForCheckout,
-                            child: const Text(
-                              '\u0421\u043e\u0437\u0434\u0430\u0442\u044c \u0430\u043a\u043a\u0430\u0443\u043d\u0442',
+                            child: Text(
+                              _tr('Создать аккаунт', 'Akkaunt yaratish'),
                               style: TextStyle(
                                 color: Color(0xFF8C0F16),
                                 fontSize: 17,
@@ -4443,8 +4742,8 @@ class _HomeScreenState extends State<HomeScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text(
-                        'Добро пожаловать',
+                      Text(
+                        _tr('Добро пожаловать', 'Xush kelibsiz'),
                         style: TextStyle(
                           color: Color(0xFF8C0F16),
                           fontSize: 24,
@@ -4452,8 +4751,11 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ),
                       const SizedBox(height: 6),
-                      const Text(
-                        'Создайте аккаунт в приложении Tomir',
+                      Text(
+                        _tr(
+                          'Создайте аккаунт в приложении Tomir',
+                          'Tomir ilovasida akkaunt yarating',
+                        ),
                         style: TextStyle(
                           color: Color(0xFF8C0F16),
                           fontSize: 16,
@@ -4480,11 +4782,11 @@ class _HomeScreenState extends State<HomeScreen> {
                               color: Color(0xFF8C0F16),
                               fontSize: 22,
                             ),
-                            decoration: const InputDecoration(
+                            decoration: InputDecoration(
                               isDense: true,
                               border: InputBorder.none,
                               contentPadding: EdgeInsets.zero,
-                              hintText: 'Имя Фамилия',
+                              hintText: _tr('Имя Фамилия', 'Ism Familiya'),
                               hintStyle: TextStyle(
                                 color: Color(0xFF8C0F16),
                                 fontSize: 22,
@@ -4551,11 +4853,11 @@ class _HomeScreenState extends State<HomeScreen> {
                                         color: Color(0xFF8C0F16),
                                         fontSize: 22,
                                       ),
-                                      decoration: const InputDecoration(
+                                      decoration: InputDecoration(
                                         isDense: true,
                                         border: InputBorder.none,
                                         contentPadding: EdgeInsets.zero,
-                                        hintText: 'Пароль',
+                                        hintText: _tr('Пароль', 'Parol'),
                                         hintStyle: TextStyle(
                                           color: Color(0xFF8C0F16),
                                           fontSize: 22,
@@ -4608,8 +4910,8 @@ class _HomeScreenState extends State<HomeScreen> {
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          const Text(
-                            'Уже есть аккаунт?',
+                          Text(
+                            _tr('Уже есть аккаунт?', 'Akkauntingiz bormi?'),
                             style: TextStyle(
                               color: Color(0xFF8C0F16),
                               fontSize: 15,
@@ -4618,8 +4920,8 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                           GestureDetector(
                             onTap: _openLoginFromRegister,
-                            child: const Text(
-                              'Войти',
+                            child: Text(
+                              _tr('Войти', 'Kirish'),
                               style: TextStyle(
                                 color: Color(0xFF8C0F16),
                                 fontSize: 20,
@@ -5178,6 +5480,14 @@ class _HomeScreenState extends State<HomeScreen> {
     if (order == null) {
       return const SizedBox.shrink();
     }
+    final status = (order['status'] ?? '').toLowerCase();
+    final isActiveForCourier =
+        status == 'paid' || status == 'accepted' || status == 'in_delivery';
+    final courierName = _safeProfileText(order['courier_name'] ?? '', fallback: '');
+    final courierPhone = _safeProfileText(order['courier_phone'] ?? '', fallback: '');
+    final courierCar = _safeProfileText(order['courier_car_number'] ?? '', fallback: '');
+    final hasCourier =
+        courierName.isNotEmpty || courierPhone.isNotEmpty || courierCar.isNotEmpty;
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
@@ -5202,6 +5512,46 @@ class _HomeScreenState extends State<HomeScreen> {
             deliveredLabel: _t('order_status_delivered'),
             canceledLabel: _t('order_status_canceled'),
           ),
+          if (isActiveForCourier && hasCourier) ...[
+            const SizedBox(height: 12),
+            Text(
+              _t('courier_info'),
+              style: const TextStyle(
+                color: Color(0xFF8C0F16),
+                fontSize: 14,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+            const SizedBox(height: 8),
+            if (courierName.isNotEmpty)
+              _OrderDetailsRow(label: _t('courier_name'), value: courierName),
+            if (courierPhone.isNotEmpty)
+              _OrderDetailsRow(label: _t('courier_phone'), value: courierPhone),
+            if (courierCar.isNotEmpty)
+              _OrderDetailsRow(label: _t('courier_car'), value: courierCar),
+            if (courierPhone.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                height: 44,
+                child: ElevatedButton.icon(
+                  onPressed: () => _callPhone(courierPhone),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF6FB833),
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                  icon: const Icon(Icons.phone_rounded, size: 18),
+                  label: Text(
+                    _t('call_courier'),
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ),
+            ],
+          ],
           const SizedBox(height: 12),
           Text(
             _t('order_items_title'),
@@ -5225,7 +5575,10 @@ class _HomeScreenState extends State<HomeScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _BonusBalanceCard(points: '$_bonusPoints'),
+        _BonusBalanceCard(
+          points: '$_bonusPoints',
+          label: _tr('Текущие бонусы', 'Joriy bonuslar'),
+        ),
         const SizedBox(height: 12),
         _ProfileSectionTitle(title: _t('bonus_history')),
         const SizedBox(height: 8),
@@ -5263,7 +5616,7 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
           ),
           const SizedBox(height: 8),
-          _buildLanguageOption('ru', 'Русский'),
+          _buildLanguageOption('ru', _tr('Русский', 'Ruscha')),
           const SizedBox(height: 8),
           _buildLanguageOption('uz', "O'zbekcha"),
         ],
@@ -5422,9 +5775,12 @@ class _HomeScreenState extends State<HomeScreen> {
         return StatefulBuilder(
           builder: (context, setDialogState) => AlertDialog(
             backgroundColor: const Color(0xFFF7F3F1),
-            title: const Text(
-              '\u0418\u0437\u043c\u0435\u043d\u0438\u0442\u044c \u043f\u0430\u0440\u043e\u043b\u044c',
-              style: TextStyle(color: Color(0xFF8C0F16), fontWeight: FontWeight.w700),
+            title: Text(
+              _tr('Изменить пароль', 'Parolni o\'zgartirish'),
+              style: const TextStyle(
+                color: Color(0xFF8C0F16),
+                fontWeight: FontWeight.w700,
+              ),
             ),
             content: Column(
               mainAxisSize: MainAxisSize.min,
@@ -5432,13 +5788,17 @@ class _HomeScreenState extends State<HomeScreen> {
                 TextField(
                   controller: oldController,
                   obscureText: true,
-                  decoration: const InputDecoration(labelText: '\u0421\u0442\u0430\u0440\u044b\u0439 \u043f\u0430\u0440\u043e\u043b\u044c'),
+                  decoration: InputDecoration(
+                    labelText: _tr('Старый пароль', 'Eski parol'),
+                  ),
                 ),
                 const SizedBox(height: 10),
                 TextField(
                   controller: newController,
                   obscureText: true,
-                  decoration: const InputDecoration(labelText: '\u041d\u043e\u0432\u044b\u0439 \u043f\u0430\u0440\u043e\u043b\u044c'),
+                  decoration: InputDecoration(
+                    labelText: _tr('Новый пароль', 'Yangi parol'),
+                  ),
                 ),
                 if (errorText != null) ...[
                   const SizedBox(height: 8),
@@ -5456,7 +5816,7 @@ class _HomeScreenState extends State<HomeScreen> {
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(context),
-                child: const Text('\u041e\u0442\u043c\u0435\u043d\u0430'),
+                child: Text(_tr('Отмена', 'Bekor qilish')),
               ),
               TextButton(
                 onPressed: () async {
@@ -5464,7 +5824,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   final newPassword = newController.text.trim();
                   if (currentPassword.isEmpty || newPassword.length < 4) {
                     setDialogState(() {
-                      errorText = 'Проверьте данные';
+                      errorText = _tr('Проверьте данные', 'Ma\'lumotlarni tekshiring');
                     });
                     return;
                   }
@@ -5475,14 +5835,17 @@ class _HomeScreenState extends State<HomeScreen> {
                   );
                   if (!ok) {
                     setDialogState(() {
-                      errorText = 'Не удалось изменить пароль';
+                      errorText = _tr(
+                        'Не удалось изменить пароль',
+                        'Parolni o\'zgartirib bo\'lmadi',
+                      );
                     });
                     return;
                   }
                   if (!context.mounted) return;
                   Navigator.pop(context);
                 },
-                child: const Text('\u0421\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c'),
+                child: Text(_tr('Сохранить', 'Saqlash')),
               ),
             ],
           ),
@@ -5515,8 +5878,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Text(
-                      'Новый адрес',
+                    Text(
+                      _tr('Новый адрес', 'Yangi manzil'),
                       style: TextStyle(
                         color: Color(0xFF8C0F16),
                         fontSize: 20,
@@ -5535,17 +5898,17 @@ class _HomeScreenState extends State<HomeScreen> {
                     const SizedBox(height: 12),
                     _buildAddressInputField(
                       controller: titleController,
-                      hint: 'Название адреса',
+                      hint: _tr('Название адреса', 'Manzil nomi'),
                     ),
                     const SizedBox(height: 10),
                     _buildAddressInputField(
                       controller: addressController,
-                      hint: 'Введите адрес',
+                      hint: _tr('Введите адрес', 'Manzilni kiriting'),
                     ),
                     const SizedBox(height: 10),
                     _buildAddressInputField(
                       controller: commentController,
-                      hint: 'Комментарий (необязательно)',
+                      hint: _tr('Комментарий (необязательно)', 'Izoh (ixtiyoriy)'),
                     ),
                     if (errorText != null) ...[
                       const SizedBox(height: 8),
@@ -5575,7 +5938,12 @@ class _HomeScreenState extends State<HomeScreen> {
                           final title = titleController.text.trim();
                           final address = addressController.text.trim();
                           if (title.isEmpty || address.isEmpty) {
-                            setDialogState(() => errorText = 'Заполните название и адрес');
+                            setDialogState(
+                              () => errorText = _tr(
+                                'Заполните название и адрес',
+                                'Nom va manzilni kiriting',
+                              ),
+                            );
                             return;
                           }
                           final comment = commentController.text.trim();
@@ -5584,8 +5952,8 @@ class _HomeScreenState extends State<HomeScreen> {
                               : '$title: $address ($comment)';
                           Navigator.pop(context, result);
                         },
-                        child: const Text(
-                          'Сохранить',
+                        child: Text(
+                          _tr('Сохранить', 'Saqlash'),
                           style: TextStyle(fontWeight: FontWeight.w700),
                         ),
                       ),
@@ -5682,22 +6050,31 @@ class _HomeScreenState extends State<HomeScreen> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Удалить адрес?'),
-        content: const Text('Адрес будет удален из сохраненных.'),
+        title: Text(_tr('Удалить адрес?', 'Manzilni o\'chirishmi?')),
+        content: Text(
+          _tr(
+            'Адрес будет удален из сохраненных.',
+            'Manzil saqlangan ro\'yxatdan o\'chiriladi.',
+          ),
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
-            child: const Text('Отмена'),
+            child: Text(_tr('Отмена', 'Bekor qilish')),
           ),
           TextButton(
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('Удалить'),
+            child: Text(_tr('Удалить', 'O\'chirish')),
           ),
         ],
       ),
     );
     if (ok != true) return;
-    final addressId = _addressIdByValue[raw];
+    var addressId = _addressIdByValue[raw];
+    if (_customerId != null && addressId == null) {
+      await _loadAddressesFromApi(_customerId!);
+      addressId = _addressIdByValue[raw];
+    }
     if (_customerId != null && addressId != null) {
       final deleted = await _deleteAddressApi(
         customerId: _customerId!,
@@ -5706,13 +6083,39 @@ class _HomeScreenState extends State<HomeScreen> {
       if (deleted) {
         await _loadAddressesFromApi(_customerId!);
       } else {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                _tr(
+                  'Не удалось удалить адрес на сервере',
+                  'Serverda manzilni o\'chirib bo\'lmadi',
+                ),
+              ),
+            ),
+          );
+        }
         return;
       }
-    } else {
+    } else if (_customerId == null) {
       setState(() {
         _userAddresses.removeAt(index);
         _addressIdByValue.remove(raw);
       });
+    } else {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              _tr(
+                'Адрес не синхронизирован с сервером',
+                'Manzil server bilan sinxronlanmagan',
+              ),
+            ),
+          ),
+        );
+      }
+      return;
     }
     _persistProfileData();
   }
@@ -5721,11 +6124,17 @@ class _HomeScreenState extends State<HomeScreen> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('\u0412\u044b\u0439\u0442\u0438 \u0438\u0437 \u0430\u043a\u043a\u0430\u0443\u043d\u0442\u0430?'),
-        content: const Text('\u041f\u043e\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u0435 \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0435.'),
+        title: Text(_tr('Выйти из аккаунта?', 'Akkauntdan chiqilsinmi?')),
+        content: Text(_tr('Подтвердите действие.', 'Amalni tasdiqlang.')),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('\u041e\u0442\u043c\u0435\u043d\u0430')),
-          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('\u0412\u044b\u0439\u0442\u0438')),
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: Text(_tr('Отмена', 'Bekor qilish')),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(_tr('Выйти', 'Chiqish')),
+          ),
         ],
       ),
     );
@@ -5736,11 +6145,22 @@ class _HomeScreenState extends State<HomeScreen> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('\u0423\u0434\u0430\u043b\u0438\u0442\u044c \u0430\u043a\u043a\u0430\u0443\u043d\u0442?'),
-        content: const Text('\u042d\u0442\u043e \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0435 \u043d\u0435\u043b\u044c\u0437\u044f \u043e\u0442\u043c\u0435\u043d\u0438\u0442\u044c.'),
+        title: Text(_tr('Удалить аккаунт?', 'Akkauntni o\'chirishmi?')),
+        content: Text(
+          _tr(
+            'Это действие нельзя отменить.',
+            'Bu amalni bekor qilib bo\'lmaydi.',
+          ),
+        ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('\u041e\u0442\u043c\u0435\u043d\u0430')),
-          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('\u0423\u0434\u0430\u043b\u0438\u0442\u044c')),
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: Text(_tr('Отмена', 'Bekor qilish')),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(_tr('Удалить', 'O\'chirish')),
+          ),
         ],
       ),
     );
@@ -5790,10 +6210,10 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
                 const SizedBox(height: 12),
-                const Text(
-                  'О компании',
+                Text(
+                  _tr('О компании', 'Kompaniya haqida'),
                   textAlign: TextAlign.center,
-                  style: TextStyle(
+                  style: const TextStyle(
                     fontSize: 18,
                     fontWeight: FontWeight.w800,
                     color: Color(0xFF8C0F16),
@@ -5813,19 +6233,19 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
                 const SizedBox(height: 10),
                 _AboutCompanyLine(
-                  label: 'Название:',
+                  label: _tr('Название:', 'Nomi:'),
                   value: _companyName.isEmpty ? '-' : _companyName,
                 ),
                 _AboutCompanyLine(
-                  label: 'Адрес:',
+                  label: _tr('Адрес:', 'Manzil:'),
                   value: _companyAddress.isEmpty ? '-' : _companyAddress,
                 ),
                 _AboutCompanyLine(
-                  label: 'Телефон:',
+                  label: _tr('Телефон:', 'Telefon:'),
                   value: _companyPhone.isEmpty ? '-' : _companyPhone,
                 ),
                 _AboutCompanyLine(
-                  label: 'Время работы:',
+                  label: _tr('Время работы:', 'Ish vaqti:'),
                   value: _companyWorkTime.isEmpty ? '-' : _companyWorkTime,
                 ),
                 const SizedBox(height: 14),
@@ -5891,6 +6311,15 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _openExternalLink(String rawUrl) async {
     final uri = Uri.tryParse(rawUrl);
     if (uri == null) return;
+    try {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {}
+  }
+
+  Future<void> _callPhone(String phone) async {
+    final digits = phone.replaceAll(RegExp(r'[^0-9+]'), '');
+    if (digits.isEmpty) return;
+    final uri = Uri.parse('tel:$digits');
     try {
       await launchUrl(uri, mode: LaunchMode.externalApplication);
     } catch (_) {}
@@ -6902,9 +7331,13 @@ class _OrderDetailsRow extends StatelessWidget {
 }
 
 class _BonusBalanceCard extends StatelessWidget {
-  const _BonusBalanceCard({required this.points});
+  const _BonusBalanceCard({
+    required this.points,
+    required this.label,
+  });
 
   final String points;
+  final String label;
 
   @override
   Widget build(BuildContext context) {
@@ -6919,10 +7352,10 @@ class _BonusBalanceCard extends StatelessWidget {
         children: [
           const Icon(Icons.stars_rounded, color: Color(0xFF6FB833), size: 30),
           const SizedBox(width: 12),
-          const Expanded(
+          Expanded(
             child: Text(
-              'Текущие бонусы',
-              style: TextStyle(
+              label,
+              style: const TextStyle(
                 color: Color(0xFF8C0F16),
                 fontSize: 16,
                 fontWeight: FontWeight.w600,
@@ -7098,6 +7531,9 @@ class _ProductCard extends StatelessWidget {
     required this.title,
     required this.subtitle,
     required this.price,
+    this.oldPrice = '',
+    this.discountLabel = 'Скидка',
+    this.addLabel = 'Добавить',
     required this.imageUrl,
     required this.qty,
     this.onTap,
@@ -7110,6 +7546,9 @@ class _ProductCard extends StatelessWidget {
   final String title;
   final String subtitle;
   final String price;
+  final String oldPrice;
+  final String discountLabel;
+  final String addLabel;
   final String imageUrl;
   final int qty;
   final VoidCallback? onTap;
@@ -7121,7 +7560,10 @@ class _ProductCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final scale = width / 78;
     final imageHeight = 78 * scale;
-    final hasSubtitle = subtitle.trim().isNotEmpty;
+    final subtitleText = subtitle.trim();
+    final oldPriceText = oldPrice.trim();
+    final secondaryLine = oldPriceText.isNotEmpty ? oldPriceText : subtitleText;
+    final hasSecondaryLine = secondaryLine.isNotEmpty;
     final titleSize = 7 * scale;
     final subtitleSize = 5 * scale;
     final priceSize = 7 * scale;
@@ -7174,17 +7616,46 @@ class _ProductCard extends StatelessWidget {
                     fontSize: titleSize,
                   ),
                 ),
-                SizedBox(height: hasSubtitle ? (2.8 * scale) : (1.4 * scale)),
-                if (hasSubtitle) ...[
-                  Text(
-                    subtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: Colors.white70,
-                      fontSize: subtitleSize,
+                SizedBox(height: hasSecondaryLine ? (2.8 * scale) : (1.4 * scale)),
+                if (hasSecondaryLine) ...[
+                  if (oldPriceText.isNotEmpty)
+                    Row(
+                      children: [
+                        Text(
+                          discountLabel,
+                          style: TextStyle(
+                            color: const Color(0xFFFF2D2D),
+                            fontSize: subtitleSize,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        SizedBox(width: 3 * scale),
+                        Expanded(
+                          child: Text(
+                            secondaryLine,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: Colors.white70,
+                              fontSize: subtitleSize,
+                              decoration: TextDecoration.lineThrough,
+                              decorationColor: const Color(0xFFFF2D2D),
+                              decorationThickness: 2,
+                            ),
+                          ),
+                        ),
+                      ],
+                    )
+                  else
+                    Text(
+                      secondaryLine,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: Colors.white70,
+                        fontSize: subtitleSize,
+                      ),
                     ),
-                  ),
                   SizedBox(height: 2.8 * scale),
                 ],
                 Text(
@@ -7212,7 +7683,7 @@ class _ProductCard extends StatelessWidget {
                             padding: EdgeInsets.zero,
                             textStyle: TextStyle(fontSize: 7 * scale),
                           ),
-                          child: const Text('\u0414\u043e\u0431\u0430\u0432\u0438\u0442\u044c'),
+                          child: Text(addLabel),
                         )
                       : DecoratedBox(
                           decoration: BoxDecoration(
